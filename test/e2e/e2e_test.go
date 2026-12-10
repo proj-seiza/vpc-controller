@@ -41,6 +41,7 @@ var containers = map[string]string{
 	"leaf2":   "clab-vpc-lab-leaf2",
 	"client1": "clab-vpc-lab-client1",
 	"client2": "clab-vpc-lab-client2",
+	"edge":    "clab-vpc-lab-edge",
 }
 
 // backend selects how the lab is deployed: "containerlab" (default) or
@@ -569,6 +570,62 @@ func TestSharedSegment(t *testing.T) {
 		out, err := shell(t, "client1", "ping -c 3 -W 2 203.0.113.11")
 		return err == nil && !strings.Contains(out, "100% packet loss"), out
 	})
+}
+
+// configureEdge sets up the router outside the fabric. It is deliberately not
+// managed by the controller: in a real deployment this is the provider or
+// customer router.
+func configureEdge(t *testing.T) {
+	t.Helper()
+	mustShell(t, "edge", "ip link set eth1 up; ip addr add 198.51.100.2/24 dev eth1 2>/dev/null || true")
+	mustExecIn(t, "edge", "vtysh",
+		"-c", "configure terminal",
+		"-c", "router bgp 64500",
+		"-c", "no bgp ebgp-requires-policy",
+		"-c", "bgp router-id 198.51.100.2",
+		"-c", "neighbor 198.51.100.3 remote-as 65000",
+		"-c", "address-family ipv4 unicast",
+		"-c", "neighbor 198.51.100.3 activate",
+		"-c", "exit-address-family",
+		"-c", "end")
+}
+
+// TestExternalBGP checks the session towards a router outside the fabric and
+// that the VPC's segments are advertised to it, including a segment that only
+// exists on the other leaf (so it has to travel EVPN first, then eBGP).
+func TestExternalBGP(t *testing.T) {
+	applyFabric(t)
+	configureEdge(t)
+
+	// The session lives inside the tenant VRF on the fabric side.
+	waitFor(t, "the eBGP session towards the edge router", 150*time.Second, func() (bool, string) {
+		out := vtysh(t, "leaf1", "show bgp vrf vrf-red summary")
+		if !strings.Contains(out, "198.51.100.2") {
+			return false, out
+		}
+		return !strings.Contains(out, "Active") && !strings.Contains(out, "Idle"), out
+	})
+
+	// The segment local to leaf1.
+	waitFor(t, "the edge router to learn the local segment", 120*time.Second, func() (bool, string) {
+		out := vtysh(t, "edge", "show ip route")
+		return strings.Contains(out, "10.10.10.0/24"), out
+	})
+
+	// The segment that only exists on leaf2: EVPN carries it to leaf1, which
+	// then advertises it to the external peer.
+	waitFor(t, "the edge router to learn the leaf2-only segment", 150*time.Second, func() (bool, string) {
+		out := vtysh(t, "edge", "show ip route")
+		return strings.Contains(out, "10.20.20.0/24"), out
+	})
+
+	// Only the configured VPC is exported, never another tenant's segment.
+	if out := vtysh(t, "edge", "show ip route"); strings.Contains(out, "10.30.30.0/24") {
+		t.Fatalf("the edge router must not receive another VPC's segment:\n%s", out)
+	}
+	if out := vtysh(t, "edge", "show ip route"); strings.Contains(out, "203.0.113.0/24") {
+		t.Fatalf("the edge router must not receive the shared VPC's segment:\n%s", out)
+	}
 }
 
 // TestDeleteRemovesDataplane checks that the teardown really removes the VXLAN

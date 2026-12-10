@@ -68,6 +68,15 @@
       ],
       "import_vrfs": [
         "shared"
+      ],
+      "external_peers": [
+        {
+          "node": "leaf1",
+          "interface": "eth3",
+          "address": "198.51.100.3/24",
+          "peer": "198.51.100.2",
+          "remote_as": 64500
+        }
       ]
     },
     {

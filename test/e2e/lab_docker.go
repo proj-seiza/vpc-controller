@@ -48,6 +48,13 @@ var dockerLeaves = []dockerNode{
 	{name: "leaf2", mgmtIP: "10.255.255.12", underlayIP: "10.255.0.3", trunkNet: "vpc-c2", trunkIP: "10.255.2.2"},
 }
 
+// dockerEdge is the router outside the fabric that leaf1 peers with.
+var dockerEdge = struct {
+	name   string
+	mgmtIP string
+	extIP  string
+}{name: "edge", mgmtIP: "10.255.255.31", extIP: "198.51.100.2"}
+
 var dockerClients = []struct {
 	name    string
 	mgmtIP  string
@@ -81,6 +88,7 @@ func deployDocker() error {
 		{"vpc-underlay", "10.255.0.0/24", "1550"},
 		{"vpc-c1", "10.255.1.0/24", ""},
 		{"vpc-c2", "10.255.2.0/24", ""},
+		{"vpc-ext", "198.51.100.0/24", ""},
 	}
 	for _, n := range networks {
 		args := []string{"network", "create", "--driver", "bridge", "--subnet", n.subnet}
@@ -109,6 +117,21 @@ func deployDocker() error {
 		}
 	}
 
+	// Extra interface on leaf1 towards the external router (eth3).
+	if err := dockerRun("network", "connect", "--ip", "198.51.100.3", "vpc-ext", container("leaf1")); err != nil {
+		return err
+	}
+
+	// The external router: management plus the peering link.
+	if err := dockerRun("run", "-d", "--name", container(dockerEdge.name), "--privileged",
+		"--network", "vpc-mgmt", "--ip", dockerEdge.mgmtIP,
+		"--entrypoint", "/bin/bash", frrImage, "-c", frrBootstrap); err != nil {
+		return err
+	}
+	if err := dockerRun("network", "connect", "--ip", dockerEdge.extIP, "vpc-ext", container(dockerEdge.name)); err != nil {
+		return err
+	}
+
 	for _, c := range dockerClients {
 		if err := dockerRun("run", "-d", "--name", container(c.name), "--privileged",
 			"--network", "vpc-mgmt", "--ip", c.mgmtIP,
@@ -124,11 +147,11 @@ func deployDocker() error {
 }
 
 func destroyDocker() error {
-	names := []string{"leaf1", "leaf2", "client1", "client2"}
+	names := []string{"leaf1", "leaf2", "client1", "client2", "edge"}
 	for _, n := range names {
 		_ = dockerRun("rm", "-f", container(n))
 	}
-	for _, n := range []string{"vpc-mgmt", "vpc-underlay", "vpc-c1", "vpc-c2"} {
+	for _, n := range []string{"vpc-mgmt", "vpc-underlay", "vpc-c1", "vpc-c2", "vpc-ext"} {
 		_ = dockerRun("network", "rm", n)
 	}
 	return nil
@@ -137,7 +160,7 @@ func destroyDocker() error {
 // waitForFRR blocks until vtysh answers inside both leaves.
 func waitForFRR() error {
 	deadline := time.Now().Add(90 * time.Second)
-	for _, leaf := range []string{"leaf1", "leaf2"} {
+	for _, leaf := range []string{"leaf1", "leaf2", "edge"} {
 		for {
 			out, err := shRaw("docker", "exec", container(leaf), "vtysh", "-c", "show version")
 			if err == nil && strings.Contains(out, "FRRouting") {

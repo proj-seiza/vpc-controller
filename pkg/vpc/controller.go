@@ -160,6 +160,10 @@ func (c *Controller) applyNode(ctx context.Context, s *Spec, node string) error 
 		}
 	}
 
+	if err := c.applyExternalPeers(s, node); err != nil {
+		return err
+	}
+
 	if err := c.applyCrossVRFRoutes(s, node); err != nil {
 		return err
 	}
@@ -175,6 +179,36 @@ func (c *Controller) applyNode(ctx context.Context, s *Spec, node string) error 
 		}
 	}
 
+	return nil
+}
+
+// applyExternalPeers prepares the links towards the routers outside the fabric.
+// The peering port (or its VLAN sub-interface) is addressed and put in the
+// tenant VRF so that the eBGP session is established inside that VRF.
+func (c *Controller) applyExternalPeers(s *Spec, node string) error {
+	for _, v := range s.VPCsForNode(node) {
+		for _, ep := range v.ExternalPeersForNode(node) {
+			link := ep.Interface
+			if ep.VLAN != 0 {
+				link = AccessInterfaceName(ep.Interface, ep.VLAN)
+				if err := c.Links.EnsureVLAN(link, ep.Interface, ep.VLAN); err != nil {
+					return fmt.Errorf("vpc %q: vlan %s: %w", v.Name, link, err)
+				}
+				if err := c.Links.SetUp(ep.Interface); err != nil {
+					return fmt.Errorf("vpc %q: up %s: %w", v.Name, ep.Interface, err)
+				}
+			}
+			if err := c.Links.AddAddress(link, ep.Address); err != nil {
+				return fmt.Errorf("vpc %q: add %s to %s: %w", v.Name, ep.Address, link, err)
+			}
+			if err := c.Links.SetMaster(link, v.VRF()); err != nil {
+				return fmt.Errorf("vpc %q: enslave %s to %s: %w", v.Name, link, v.VRF(), err)
+			}
+			if err := c.Links.SetUp(link); err != nil {
+				return fmt.Errorf("vpc %q: up %s: %w", v.Name, link, err)
+			}
+		}
+	}
 	return nil
 }
 
@@ -354,6 +388,20 @@ func (c *Controller) deleteNode(ctx context.Context, s *Spec, node string) error
 			return fmt.Errorf("delete %s: %w", L3BridgeName(v.L3VNI), err)
 		}
 	}
+	for i := len(vpcs) - 1; i >= 0; i-- {
+		// Only the VLAN sub-interface is ours; when the peer runs on the port
+		// itself the port belongs to the topology and is left alone.
+		for _, ep := range vpcs[i].ExternalPeersForNode(node) {
+			if ep.VLAN == 0 {
+				continue
+			}
+			access := AccessInterfaceName(ep.Interface, ep.VLAN)
+			if err := c.Links.DeleteLink(access); err != nil {
+				return fmt.Errorf("delete %s: %w", access, err)
+			}
+		}
+	}
+
 	for i := len(vpcs) - 1; i >= 0; i-- {
 		vrf := vpcs[i].VRF()
 		if err := c.Links.DeleteLink(vrf); err != nil {

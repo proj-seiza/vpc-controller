@@ -2,6 +2,7 @@ package vpc
 
 import (
 	"context"
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -496,5 +497,177 @@ func TestValidateImportVRFs(t *testing.T) {
 				t.Fatalf("expected error containing %q, got %v", tc.want, err)
 			}
 		})
+	}
+}
+
+func addExternalPeer(t *testing.T, s *Spec) {
+	t.Helper()
+	peer := ExternalPeer{
+		Node:      "leaf1",
+		Interface: "eth3",
+		Address:   mustPrefix(t, "198.51.100.3/24"),
+		Peer:      mustAddr(t, "198.51.100.2"),
+		RemoteAS:  64500,
+		Password:  "secret",
+	}
+	s.VPCs[0].ExternalPeers = append(s.VPCs[0].ExternalPeers, peer)
+}
+
+func TestExternalPeerDataplaneAndConfig(t *testing.T) {
+	spec := testSpec(t)
+	addExternalPeer(t, spec)
+	c := &Controller{Links: NewRecordingLinkManager(), FRR: &recordingFRR{}}
+
+	links, commands, err := c.Plan(spec, "leaf1")
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+
+	joined := strings.Join(links, "\n")
+	for _, want := range []string{
+		"addr eth3 198.51.100.3/24",
+		"master eth3 -> vrf-red",
+		"up eth3",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("dataplane is missing %q:\n%s", want, joined)
+		}
+	}
+
+	cfg := strings.Join(commands, "\n")
+	for _, want := range []string{
+		"no bgp ebgp-requires-policy",
+		"neighbor 198.51.100.2 remote-as 64500",
+		"neighbor 198.51.100.2 password secret",
+		"neighbor 198.51.100.2 activate",
+	} {
+		if !strings.Contains(cfg, want) {
+			t.Errorf("frr config is missing %q:\n%s", want, cfg)
+		}
+	}
+
+	// The neighbour must be configured inside the tenant VRF, not globally.
+	idx := strings.Index(cfg, "router bgp 65000 vrf vrf-red")
+	if idx < 0 || !strings.Contains(cfg[idx:], "neighbor 198.51.100.2 activate") {
+		t.Errorf("the external peer must live in the tenant VRF instance:\n%s", cfg)
+	}
+	if strings.Contains(cfg[:idx], "neighbor 198.51.100.2") {
+		t.Errorf("the external peer must not be configured in the default instance")
+	}
+}
+
+func TestExternalPeerWithVLAN(t *testing.T) {
+	spec := testSpec(t)
+	spec.VPCs[0].ExternalPeers = append(spec.VPCs[0].ExternalPeers, ExternalPeer{
+		Node:      "leaf1",
+		Interface: "eth2",
+		VLAN:      999,
+		Address:   mustPrefix(t, "198.51.100.3/24"),
+		Peer:      mustAddr(t, "198.51.100.2"),
+		RemoteAS:  64500,
+	})
+	c := &Controller{Links: NewRecordingLinkManager(), FRR: &recordingFRR{}}
+
+	links, _, err := c.Plan(spec, "leaf1")
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	joined := strings.Join(links, "\n")
+	for _, want := range []string{"vlan eth2.999 parent eth2 vid 999", "addr eth2.999 198.51.100.3/24", "master eth2.999 -> vrf-red"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("dataplane is missing %q:\n%s", want, joined)
+		}
+	}
+}
+
+// A node that only holds the external session for a VPC still needs the VRF.
+func TestExternalPeerOnlyNodeGetsTheVRF(t *testing.T) {
+	spec := testSpec(t)
+	// leaf1 carries no segment of this VPC; it only holds the session.
+	spec.VPCs[0].Segments[0].VLANs = map[string]uint16{"leaf2": 120}
+	spec.VPCs[0].Segments[0].Ports = map[string][]string{"leaf2": {"eth2"}}
+	spec.VPCs[0].Segments[1].VLANs = map[string]uint16{"leaf2": 220}
+	spec.VPCs[0].Segments[1].Ports = map[string][]string{"leaf2": {"eth2"}}
+	spec.VPCs[0].ExternalPeers = []ExternalPeer{{
+		Node:      "leaf1",
+		Interface: "eth3",
+		Address:   mustPrefix(t, "198.51.100.3/24"),
+		Peer:      mustAddr(t, "198.51.100.2"),
+		RemoteAS:  64500,
+	}}
+	c := &Controller{Links: NewRecordingLinkManager(), FRR: &recordingFRR{}}
+
+	links, commands, err := c.Plan(spec, "leaf1")
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if !strings.Contains(strings.Join(links, "\n"), "vrf vrf-red table") {
+		t.Errorf("the tenant VRF must exist:\n%s", strings.Join(links, "\n"))
+	}
+	if !strings.Contains(strings.Join(commands, "\n"), "neighbor 198.51.100.2 remote-as 64500") {
+		t.Errorf("the external peer must be configured")
+	}
+}
+
+func TestValidateExternalPeers(t *testing.T) {
+	valid := func() ExternalPeer {
+		return ExternalPeer{
+			Node:      "leaf1",
+			Interface: "eth3",
+			Address:   mustPrefix(t, "198.51.100.3/24"),
+			Peer:      mustAddr(t, "198.51.100.2"),
+			RemoteAS:  64500,
+		}
+	}
+	tests := []struct {
+		name   string
+		mutate func(*ExternalPeer)
+		want   string
+	}{
+		{"unknown node", func(ep *ExternalPeer) { ep.Node = "spine1" }, "unknown node"},
+		{"missing interface", func(ep *ExternalPeer) { ep.Interface = "" }, "interface must be set"},
+		{"peer outside subnet", func(ep *ExternalPeer) { ep.Peer = mustAddr(t, "192.0.2.1") }, "outside the peering subnet"},
+		{"missing remote as", func(ep *ExternalPeer) { ep.RemoteAS = 0 }, "remote_as must be set"},
+		{"missing address", func(ep *ExternalPeer) { ep.Address = netip.Prefix{} }, "address must be set"},
+		{"bad vlan", func(ep *ExternalPeer) { ep.VLAN = 5000 }, "out of range"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testSpec(t)
+			s.Normalize()
+			ep := valid()
+			tc.mutate(&ep)
+			s.VPCs[0].ExternalPeers = []ExternalPeer{ep}
+			err := s.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+
+	t.Run("duplicate peer", func(t *testing.T) {
+		s := testSpec(t)
+		s.Normalize()
+		s.VPCs[0].ExternalPeers = []ExternalPeer{valid(), valid()}
+		err := s.Validate()
+		if err == nil || !strings.Contains(err.Error(), "already configured") {
+			t.Fatalf("expected duplicate peer error, got %v", err)
+		}
+	})
+}
+
+func TestValidateExternalPeerMustBeEBGP(t *testing.T) {
+	s := testSpec(t)
+	s.Normalize()
+	s.VPCs[0].ExternalPeers = []ExternalPeer{{
+		Node:      "leaf1",
+		Interface: "eth3",
+		Address:   mustPrefix(t, "198.51.100.3/24"),
+		Peer:      mustAddr(t, "198.51.100.2"),
+		RemoteAS:  65000, // same as the fabric ASN
+	}}
+	err := s.Validate()
+	if err == nil || !strings.Contains(err.Error(), "only configures eBGP peers") {
+		t.Fatalf("expected the same-AS peer to be rejected, got %v", err)
 	}
 }

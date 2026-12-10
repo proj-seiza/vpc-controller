@@ -91,10 +91,37 @@ func (s *Spec) NodeCommands(nodeName string) ([]string, error) {
 		out = append(out, "exit-vrf")
 
 		out = append(out, fmt.Sprintf("router bgp %d vrf %s", n.ASN, vrf))
+
+		// BGP sessions towards routers outside the fabric. The VPC's segment
+		// subnets are advertised to them.
+		external := v.ExternalPeersForNode(nodeName)
+		if len(external) > 0 {
+			// Traditional FRR configuration requires an import and export
+			// policy on eBGP sessions (RFC 8212). The fabric side is policy
+			// free by design: filtering belongs to the external router.
+			out = append(out, "no bgp ebgp-requires-policy")
+			for _, ep := range external {
+				out = append(out, fmt.Sprintf("neighbor %s remote-as %d", ep.Peer, ep.RemoteAS))
+				if ep.Password != "" {
+					out = append(out, fmt.Sprintf("neighbor %s password %s", ep.Peer, ep.Password))
+				}
+				if ep.Multihop > 0 {
+					out = append(out, fmt.Sprintf("neighbor %s ebgp-multihop %d", ep.Peer, ep.Multihop))
+					if ep.Address.IsValid() {
+						out = append(out, fmt.Sprintf("neighbor %s update-source %s", ep.Peer, ep.Address.Addr()))
+					}
+				}
+			}
+		}
+
 		out = append(out, "address-family ipv4 unicast")
 		// Every segment subnet is a connected route in the VRF, so this
-		// exports all of them as EVPN type 5 routes.
+		// exports all of them as EVPN type 5 routes and announces them to the
+		// external peers.
 		out = append(out, "redistribute connected")
+		for _, ep := range external {
+			out = append(out, fmt.Sprintf("neighbor %s activate", ep.Peer))
+		}
 		out = append(out, "exit-address-family")
 		out = append(out, "address-family l2vpn evpn")
 		out = append(out, "advertise ipv4 unicast")

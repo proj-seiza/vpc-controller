@@ -28,7 +28,14 @@
    │ 10.10.10.10/24     │                              │ 10.10.10.11/24     │
    │ 10.30.30.10/24     │                              │ 10.20.20.11/24     │
    │ default via .1     │                              │ 10.30.30.11/24     │
+   │                    │                              │ 203.0.113.11/24    │
    └────────────────────┘                              └────────────────────┘
+            │ eth3
+            │ 198.51.100.0/24
+   ┌────────┴───────────┐
+   │   edge (外部ルーター) │   AS 64500 / 198.51.100.2
+   │   eBGP でセグメントを受信 │   ※ ライブラリの管理対象外
+   └────────────────────┘
 ```
 
 - **アンダーレイ** は IS-IS。loopback を広告し、iBGP EVPN セッションは loopback 間で張る
@@ -43,7 +50,8 @@
 | leaf1 | VTEP / EVPN PE | 10.0.0.11/32 | eth1 10.0.0.0/31 | ASN 65000 |
 | leaf2 | VTEP / EVPN PE | 10.0.0.12/32 | eth1 10.0.0.1/31 | ASN 65000 |
 | client1 | テナントホスト | — | eth1 (トランク) | VLAN 110, 310 |
-| client2 | テナントホスト | — | eth1 (トランク) | VLAN 120, 220, 320 |
+| client2 | テナントホスト | — | eth1 (トランク) | VLAN 120, 220, 320, 530 |
+| edge | 外部ルーター (AS 64500) | — | eth1 198.51.100.2/24 | 管理対象外。leaf1 と eBGP |
 
 ### IS-IS パラメータ
 
@@ -161,8 +169,11 @@ vrf vrf-red
 vni 20010
 exit-vrf
 router bgp 65000 vrf vrf-red
+no bgp ebgp-requires-policy
+neighbor 198.51.100.2 remote-as 64500
 address-family ipv4 unicast
 redistribute connected
+neighbor 198.51.100.2 activate
 exit-address-family
 address-family l2vpn evpn
 advertise ipv4 unicast
@@ -217,6 +228,36 @@ route table 1001 203.0.113.0/24 dev vrf-shared
 BGP の `import vrf` を使わない理由: 取り込んだ経路が `advertise ipv4 unicast` で EVPN に
 再広告され、対向 VTEP から元の VRF へ戻る経路と競合してループします。静的クロス参照は
 BGP RIB に入らないため再広告されません。
+
+## 5.2 外部 eBGP ピア
+
+`red` VPC は leaf1 の `eth3` から外部ルーター（AS 64500）と eBGP を張り、セグメントを広報します。
+
+```
+# leaf1 の vrf-red
+router bgp 65000 vrf vrf-red
+ no bgp ebgp-requires-policy
+ neighbor 198.51.100.2 remote-as 64500
+ address-family ipv4 unicast
+  redistribute connected
+  neighbor 198.51.100.2 activate
+ exit-address-family
+```
+
+| 経路 | 外部ルーターでの見え方 |
+| --- | --- |
+| `10.10.10.0/24` (leaf1 の web) | 直接広報される |
+| `10.20.20.0/24` (leaf2 のみの db) | EVPN で leaf1 に渡り、eBGP で広報される |
+| `10.30.30.0/24` (blue VPC) | 広報されない（VRF が違うため） |
+| `203.0.113.0/24` (共有セグメント) | 広報されない（VRF 間の静的参照は BGP に載らないため） |
+
+外部ルーター側の実際の受信結果:
+
+```
+edge# show ip route bgp
+B>* 10.10.10.0/24 [20/0] via 198.51.100.3, eth1, weight 1
+B>* 10.20.20.0/24 [20/0] via 198.51.100.3, eth1, weight 1
+```
 
 ## 6. パケットの流れ
 

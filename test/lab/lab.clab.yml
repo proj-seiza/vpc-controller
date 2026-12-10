@@ -1,26 +1,28 @@
-# Two VTEPs running FRR plus one host behind each leaf.
+# Two VTEPs running FRR, one host behind each leaf, and a router outside the
+# fabric that peers with leaf1 over eBGP.
 #
-# The leaves are deliberately bare: the vpc-controller libary, driven by
-# `vpcctl apply`, is what installs the VXLAN devices, the bridges, the per-node
-# VLANs, the anycast gateway and the EVPN configuration.
-#
-#   leaf1 ---- eth1 ---- leaf2          underlay, 10.0.0.0/31
+#   leaf1 ---- eth1 ---- leaf2            underlay, IS-IS 49.0001
 #     |                    |
-#    eth2                 eth2          trunk towards the hosts
+#    eth2                 eth2            trunk towards the hosts
 #     |                    |
 #  client1              client2
 #
-#     leaf1              leaf2
-#     VPC red  web  VLAN 110 / 120
-#     VPC red  db   VLAN 210 / 220
-#     VPC blue app  VLAN 310 / 320
+#   leaf1 ---- eth3 ---- edge             eBGP 65000 <-> 64500
+#                                         (198.51.100.0/24)
 #
-# The underlay between the leaves is IS-IS. Every VLAN above is local to its
-# node: the same segment is a different VLAN on every leaf.
+#   leaf1              leaf2
+#   VPC red  web  VLAN 110 / 120
+#   VPC red  db   ----  / 220             db lives on leaf2 only
+#   VPC blue app  VLAN 310 / 320
+#   VPC shared svc --- / 530              global range, shared services
+#
+# The leaves are deliberately bare: the vpc-controller library, driven by
+# `vpcctl apply`, installs the VXLAN devices, the bridges, the per-node VLANs,
+# the anycast gateway and the EVPN configuration. The edge router is external
+# and is configured by the test, not by the library.
 #
 # Requires containerlab with the native `frr` kind (>= 0.73) and an FRR
-# containerlab image (>= 10.7.1). See the README for the classic
-# `kind: linux` equivalent.
+# containerlab image (>= 10.7.1).
 
 name: vpc-lab
 
@@ -46,8 +48,15 @@ topology:
     client2:
       kind: linux
       image: alpine:3.20
+    edge:
+      kind: frr
+      image: quay.io/frrouting/frr:containerlab-10.7.1
+      daemons:
+        - zebra
+        - bgpd
 
   links:
     - endpoints: ["leaf1:eth1", "leaf2:eth1"]
     - endpoints: ["leaf1:eth2", "client1:eth1"]
     - endpoints: ["leaf2:eth2", "client2:eth1"]
+    - endpoints: ["leaf1:eth3", "edge:eth1"]

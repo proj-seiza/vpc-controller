@@ -26,6 +26,7 @@ VPC shared ── VRF vrf-shared / L3VNI 20030
 - [アンダーレイ: IS-IS と loopback](#アンダーレイ-isis-と-loopback)
 - [VLAN はノードローカル](#vlan-はノードローカル)
 - [共有セグメント (VPC 間の到達性)](#共有セグメント-vpc-間の到達性)
+- [外部 eBGP ピア (セグメントの広報)](#外部-ebgp-ピア-セグメントの広報)
 - [データプレーンの作り方](#データプレーンの作り方)
 - [vtysh の pipe の使い方](#vtysh-の-pipe-の使い方)
 - [ディレクトリ構成](#ディレクトリ構成)
@@ -181,6 +182,42 @@ import をたどって自動的に決めます。
 > (`43.229.16.169`) しか持っていないため、外から到達させるにはプロバイダからの prefix 割当か NAT が
 > 必要です。ラボの例では TEST-NET-3 (203.0.113.0/24) を使っています。
 
+## 外部 eBGP ピア (セグメントの広報)
+
+VPC ごとに、ファブリックの外にあるルーターと **eBGP** を張り、その VPC のセグメントを広報できます。
+外部ルーターは管理対象外で、設定するのはファブリック側だけです。
+
+```json
+"external_peers": [{
+  "node": "leaf1",
+  "interface": "eth3",
+  "address": "198.51.100.3/24",
+  "peer": "198.51.100.2",
+  "remote_as": 64500
+}]
+```
+
+生成される設定（VPC の BGP インスタンス内）:
+
+```
+router bgp 65000 vrf vrf-red
+ no bgp ebgp-requires-policy          ← 従来設定では eBGP にポリシーが必須のため無効化
+ neighbor 198.51.100.2 remote-as 64500
+ address-family ipv4 unicast
+  redistribute connected             ← セグメントを IPv4 ユニキャストへ載せる
+  neighbor 198.51.100.2 activate     ← 外部ピアへ広報
+ exit-address-family
+```
+
+| 項目 | 動作 |
+| --- | --- |
+| データプレーン | `<interface>` にアドレスを付け、その VPC の VRF に収容する（`vlan` 指定時は `<interface>.<vlan>` を作成） |
+| 広報範囲 | その VPC の VRF にある経路のみ。他の VPC や共有セグメントの経路は出ない |
+| 他リーフのセグメント | EVPN でリーフ間を渡ったあと、eBGP で外部へ広報される |
+| AS | `remote_as` はノードの ASN と異なる必要がある（eBGP 専用。iBGP は対象外） |
+| 認証・マルチホップ | `password` で TCP-MD5、`multihop` でマルチホップ（`update-source` は `address` のアドレス） |
+| 注意 | ピアリングリンク自体の接続経路（例 `198.51.100.0/24`）も `redistribute connected` で広報される。外部側でフィルタする |
+
 ## データプレーンの作り方
 
 FRR の EVPN ドキュメントにある **traditional bridge + traditional VXLAN device** モデルです。
@@ -314,6 +351,7 @@ docker バックエンドは `vpc-mgmt` / `vpc-underlay` / `vpc-c1` / `vpc-c2` �
 | `TestAnycastGatewayMAC` | 両ホストでゲートウェイ MAC が anycast MAC に解決される |
 | `TestRoutedTraffic` | client1 は red/db のインターフェースを持たない。leaf2 専用サブネットが Type-5 で広告され、leaf1 が VRF にインストールし、L3VNI 経由で疎通する (往復) |
 | `TestSharedSegment` | グローバル帯の共有セグメント (leaf2 のみ) に client1 から到達。テナント VRF ↔ 共有 VRF のクロス参照が入り、L3VNI 経由で疎通 |
+| `TestExternalBGP` | 外部ルーターと eBGP セッションが Established。ローカルのセグメントと、leaf2 にしか無いセグメント（EVPN 経由）が広報され、他 VPC と共有セグメントは広報されない |
 | `TestDeleteRemovesDataplane` | delete でデータプレーンが消え、IS-IS と他ノードは無傷 |
 | `TestPlanStable` | ホストとコンテナ内で計画が一致 |
 
@@ -333,6 +371,9 @@ client1                     client2
 | red / db | — | 220 | — | 10.20.20.11/24 |
 | blue / app | 310 | 320 | 10.30.30.10/24 | 10.30.30.11/24 |
 | shared / svc | — | 530 | — | 203.0.113.11/24 |
+
+ファブリックの外には、leaf1 と eBGP を張る外部ルーター（AS 64500、`198.51.100.2`）を置いています。
+leaf1 側は `198.51.100.3/24` で、この外部ルーターはライブラリの管理対象外です（ラボではテストが設定）。
 
 アドレス計画・VNI/VLAN 割り当て・各ノードのオブジェクト一覧・生成される FRR 設定・パケットの流れは
 [トポロジー設計書](docs/topology.md) にまとめてあります。
@@ -392,8 +433,8 @@ docker 上に 2 リーフ + 2 ホストのファブリックを実際に構築�
 | 項目 | 結果 |
 | --- | --- |
 | `go build ./...` / `go vet ./...` (containerlab タグ含む) | OK |
-| `go test ./...` / `go test -race ./...` | 68 件 パス |
-| `go test -tags containerlab` (docker バックエンド) | 9 件 パス (約 66 秒) |
+| `go test ./...` / `go test -race ./...` | 80 件 パス |
+| `go test -tags containerlab` (docker バックエンド) | 10 件 パス (約 71 秒) |
 | IS-IS 隣接確立・loopback 到達性 | 実機で確認 |
 | VLAN がノードごとに異なること (leaf1 110/310, leaf2 120/220/320) | 実機で確認 |
 | EVPN セッション・VNI 認識・L3VNI の VRF 紐付け | 実機で確認 |
@@ -401,8 +442,9 @@ docker 上に 2 リーフ + 2 ホストのファブリックを実際に構築�
 | anycast ゲートウェイ MAC | 実機で確認 |
 | Type-5 ルートの広告・インストールと L3VNI 経由のルーティング | 実機で確認 |
 | グローバル帯の共有セグメントへの VPC 間到達 (クロス参照) | 実機で確認 |
+| 外部ルーターとの eBGP とセグメントの広報 | 実機で確認 |
 | delete によるデータプレーン撤去 | 実機で確認 |
-| containerlab 本体での実行 | **実行済み**。`VPC_CLAB_CMD=scripts/clab.sh` 経由で containerlab 0.83.0 + FRR 10.7.1 の `frr` kind を使い、9 件すべてパス |
+| containerlab 本体での実行 | **実行済み**。`VPC_CLAB_CMD=scripts/clab.sh` 経由で containerlab 0.83.0 + FRR 10.7.1 の `frr` kind を使い、10 件すべてパス |
 
 ### FRR のバージョン差
 

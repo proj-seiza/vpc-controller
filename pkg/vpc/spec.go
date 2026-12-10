@@ -203,6 +203,10 @@ type VPC struct {
 
 	// Segments are the L2 domains of the VPC, one L2VNI each.
 	Segments []Segment `json:"segments"`
+
+	// ExternalPeers are the BGP sessions towards routers outside the fabric.
+	// The VPC's segment subnets are advertised to them.
+	ExternalPeers []ExternalPeer `json:"external_peers,omitempty"`
 }
 
 // Segment is one L2 domain (MAC-VRF) inside a VPC.
@@ -229,6 +233,47 @@ type Segment struct {
 	// tagged sub-interface <port>.<vlan> is created and enslaved to the
 	// segment bridge.
 	Ports map[string][]string `json:"ports,omitempty"`
+}
+
+// ExternalPeer is an eBGP session from one node of the VPC towards a router
+// outside the fabric. The remote AS must differ from the node's AS, because
+// the session is meant to be an inter-AS one; iBGP towards an external route
+// reflector is out of scope.
+//
+// The external router is not managed by this controller: only the fabric side
+// of the session is configured here.
+//
+// The segment subnets of the VPC are advertised to the peer: they are already
+// redistributed into the VPC's IPv4 unicast RIB, so activating the neighbour is
+// enough. Because the peer lives in the tenant VRF, only that VPC's routes are
+// exported, never another tenant's.
+type ExternalPeer struct {
+	// Node is the fabric node that holds the session.
+	Node string `json:"node"`
+
+	// Interface is the port towards the external router.
+	Interface string `json:"interface"`
+
+	// VLAN, when set, creates <interface>.<vlan> and peers over the
+	// sub-interface. Zero means the port itself is used.
+	VLAN uint16 `json:"vlan,omitempty"`
+
+	// Address is the local address of the peering link and must be unique on
+	// the node.
+	Address netip.Prefix `json:"address"`
+
+	// Peer is the address of the external router.
+	Peer netip.Addr `json:"peer"`
+
+	// RemoteAS is the AS of the external router.
+	RemoteAS uint32 `json:"remote_as"`
+
+	// Password enables TCP-MD5 on the session.
+	Password string `json:"password,omitempty"`
+
+	// Multihop allows the session to be established over more than one hop
+	// (and switches on update-source with Address).
+	Multihop uint8 `json:"multihop,omitempty"`
 }
 
 // Normalize fills in every default value. It is idempotent.
@@ -294,6 +339,7 @@ func (s *Spec) Clone() *Spec {
 		v := &out.VPCs[i]
 		v.GatewayMAC = append(MAC(nil), s.VPCs[i].GatewayMAC...)
 		v.ImportVRFs = append([]string(nil), s.VPCs[i].ImportVRFs...)
+		v.ExternalPeers = append([]ExternalPeer(nil), s.VPCs[i].ExternalPeers...)
 		v.Segments = make([]Segment, len(s.VPCs[i].Segments))
 		copy(v.Segments, s.VPCs[i].Segments)
 		for j := range v.Segments {
@@ -357,7 +403,7 @@ func (s *Spec) NodeNames() []string {
 func (s *Spec) VPCsForNode(node string) []VPC {
 	needed := make(map[string]bool, len(s.VPCs))
 	for _, v := range s.VPCs {
-		if len(v.SegmentsForNode(node)) > 0 {
+		if len(v.SegmentsForNode(node)) > 0 || len(v.ExternalPeersForNode(node)) > 0 {
 			needed[v.Name] = true
 		}
 	}
@@ -404,6 +450,17 @@ func (s *Spec) VPC(name string) (*VPC, bool) {
 		}
 	}
 	return nil, false
+}
+
+// ExternalPeersForNode returns the external BGP peers that the node holds.
+func (v VPC) ExternalPeersForNode(node string) []ExternalPeer {
+	var out []ExternalPeer
+	for _, ep := range v.ExternalPeers {
+		if ep.Node == node {
+			out = append(out, ep)
+		}
+	}
+	return out
 }
 
 // Segment returns the named segment.
@@ -573,6 +630,10 @@ func (s *Spec) validateVPCs() []error {
 			errs = append(errs, fmt.Errorf("%s: gateway_mac must be a 48 bit address", where))
 		}
 
+		errs = append(errs, s.validateExternalPeers(v)...)
+
+		errs = append(errs, s.validateExternalPeers(v)...)
+
 		for _, dep := range v.ImportVRFs {
 			if dep == v.Name {
 				errs = append(errs, fmt.Errorf("%s: import_vrfs must not reference itself", where))
@@ -670,6 +731,68 @@ func (s *Spec) validateVPCs() []error {
 		}
 	}
 
+	return errs
+}
+
+// validateExternalPeers checks the BGP sessions towards routers outside the
+// fabric.
+func (s *Spec) validateExternalPeers(v VPC) []error {
+	var errs []error
+	where := fmt.Sprintf("vpc %q", v.Name)
+
+	seen := make(map[string]bool, len(v.ExternalPeers))
+	for i, ep := range v.ExternalPeers {
+		ew := fmt.Sprintf("%s external_peers[%d]", where, i)
+		if !s.hasNodeName(ep.Node) {
+			errs = append(errs, fmt.Errorf("%s: unknown node %q", ew, ep.Node))
+			continue
+		}
+		ew = fmt.Sprintf("%s external_peers[%d] (node %q)", where, i, ep.Node)
+
+		if ep.Interface == "" {
+			errs = append(errs, fmt.Errorf("%s: interface must be set", ew))
+		} else if len(ep.Interface) > maxIfaceName {
+			errs = append(errs, fmt.Errorf("%s: interface %q is longer than %d bytes", ew, ep.Interface, maxIfaceName))
+		}
+		if ep.VLAN != 0 && (ep.VLAN < MinVLAN || ep.VLAN > MaxVLAN) {
+			errs = append(errs, fmt.Errorf("%s: vlan %d out of range %d..%d", ew, ep.VLAN, MinVLAN, MaxVLAN))
+		}
+		if ep.VLAN != 0 && len(vlanIfaceName(ep.Interface, ep.VLAN)) > maxIfaceName {
+			errs = append(errs, fmt.Errorf("%s: interface %q with vlan %d is longer than %d bytes", ew, ep.Interface, ep.VLAN, maxIfaceName))
+		}
+
+		if !ep.Address.IsValid() {
+			errs = append(errs, fmt.Errorf("%s: address must be set", ew))
+		} else if !ep.Address.Addr().Is4() {
+			errs = append(errs, fmt.Errorf("%s: address %s must be IPv4", ew, ep.Address))
+		}
+		if !ep.Peer.IsValid() {
+			errs = append(errs, fmt.Errorf("%s: peer must be set", ew))
+		} else if ep.Address.IsValid() && !ep.Address.Contains(ep.Peer) {
+			errs = append(errs, fmt.Errorf("%s: peer %s is outside the peering subnet %s", ew, ep.Peer, ep.Address))
+		}
+		if ep.RemoteAS == 0 {
+			errs = append(errs, fmt.Errorf("%s: remote_as must be set", ew))
+		} else if n, ok := s.Node(ep.Node); ok {
+			asn := n.ASN
+			if asn == 0 {
+				asn = s.Fabric.ASN
+			}
+			if ep.RemoteAS == asn {
+				errs = append(errs, fmt.Errorf("%s: remote_as %d equals the node ASN; this feature only configures eBGP peers", ew, ep.RemoteAS))
+			}
+		}
+		if ep.Multihop > 255 {
+			errs = append(errs, fmt.Errorf("%s: multihop must be at most 255", ew))
+		}
+
+		if ep.Peer.IsValid() {
+			if seen[ep.Peer.String()] {
+				errs = append(errs, fmt.Errorf("%s: peer %s is already configured on this node", ew, ep.Peer))
+			}
+			seen[ep.Peer.String()] = true
+		}
+	}
 	return errs
 }
 
