@@ -1,5 +1,7 @@
 # vpc-controller
 
+`https://github.com/proj-seiza/vpc-controller`
+
 FRR を制御して **EVPN/VXLAN + VLAN** の VPC を構築する Go ライブラリです。
 
 VPC は **L3VNI (IP-VRF)** を頂点とし、その配下に **セグメント (L2VNI)** を持つ階層構造です。
@@ -227,6 +229,12 @@ test/e2e/       containerlab 統合テスト (//go:build containerlab)
 ## ライブラリとして使う
 
 ```go
+import (
+	"github.com/proj-seiza/vpc-controller/pkg/frr"
+	"github.com/proj-seiza/vpc-controller/pkg/netlinkd"
+	"github.com/proj-seiza/vpc-controller/pkg/vpc"
+)
+
 spec := &vpc.Spec{ /* fabric + vpcs */ }
 spec.Normalize()
 if err := spec.Validate(); err != nil { return err }
