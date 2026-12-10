@@ -1,0 +1,500 @@
+package vpc
+
+import (
+	"context"
+	"strings"
+	"testing"
+)
+
+func splitLines(s string) []string {
+	var out []string
+	for _, line := range strings.Split(s, "\n") {
+		if line = strings.TrimSpace(line); line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func assertLines(t *testing.T, what string, got []string, want string) {
+	t.Helper()
+	expected := splitLines(want)
+	if len(got) != len(expected) {
+		t.Fatalf("%s: got %d lines, want %d\n--- got ---\n%s\n--- want ---\n%s",
+			what, len(got), len(expected), strings.Join(got, "\n"), strings.Join(expected, "\n"))
+	}
+	for i := range expected {
+		if got[i] != expected[i] {
+			t.Fatalf("%s: line %d\n got: %s\nwant: %s", what, i+1, got[i], expected[i])
+		}
+	}
+}
+
+// TestPlanPerNodeVLAN is the core property of the library: every segment is a
+// different VLAN on every node.
+func TestPlanPerNodeVLAN(t *testing.T) {
+	spec := testSpec(t)
+	c := &Controller{Links: NewRecordingLinkManager(), FRR: &recordingFRR{}}
+
+	leaf1Calls, _, err := c.Plan(spec, "leaf1")
+	if err != nil {
+		t.Fatalf("plan leaf1: %v", err)
+	}
+	leaf2Calls, _, err := c.Plan(spec, "leaf2")
+	if err != nil {
+		t.Fatalf("plan leaf2: %v", err)
+	}
+
+	assertLines(t, "leaf1 dataplane", leaf1Calls, `
+		addr lo 10.0.0.11/32
+		up lo
+		addr eth1 10.0.0.0/31
+		up eth1
+		vrf vrf-red table 1000
+		up vrf-red
+		bridge br20010
+		master br20010 -> vrf-red
+		vxlan vx20010 vni 20010 local 10.0.0.11 port 4789 learning false
+		master vx20010 -> br20010
+		up vx20010
+		up br20010
+		bridge br10010 mac aa:bb:cc:00:00:01
+		master br10010 -> vrf-red
+		addr br10010 10.10.10.1/24
+		vxlan vx10010 vni 10010 local 10.0.0.11 port 4789 learning false
+		master vx10010 -> br10010
+		up vx10010
+		vlan eth2.110 parent eth2 vid 110
+		master eth2.110 -> br10010
+		up eth2.110
+		up br10010
+		bridge br10011 mac aa:bb:cc:00:00:01
+		master br10011 -> vrf-red
+		addr br10011 10.20.20.1/24
+		vxlan vx10011 vni 10011 local 10.0.0.11 port 4789 learning false
+		master vx10011 -> br10011
+		up vx10011
+		vlan eth2.210 parent eth2 vid 210
+		master eth2.210 -> br10011
+		up eth2.210
+		up br10011
+	`)
+
+	assertLines(t, "leaf2 dataplane", leaf2Calls, `
+		addr lo 10.0.0.12/32
+		up lo
+		addr eth1 10.0.0.1/31
+		up eth1
+		vrf vrf-red table 1000
+		up vrf-red
+		bridge br20010
+		master br20010 -> vrf-red
+		vxlan vx20010 vni 20010 local 10.0.0.12 port 4789 learning false
+		master vx20010 -> br20010
+		up vx20010
+		up br20010
+		bridge br10010 mac aa:bb:cc:00:00:01
+		master br10010 -> vrf-red
+		addr br10010 10.10.10.1/24
+		vxlan vx10010 vni 10010 local 10.0.0.12 port 4789 learning false
+		master vx10010 -> br10010
+		up vx10010
+		vlan eth2.120 parent eth2 vid 120
+		master eth2.120 -> br10010
+		up eth2.120
+		up br10010
+		bridge br10011 mac aa:bb:cc:00:00:01
+		master br10011 -> vrf-red
+		addr br10011 10.20.20.1/24
+		vxlan vx10011 vni 10011 local 10.0.0.12 port 4789 learning false
+		master vx10011 -> br10011
+		up vx10011
+		vlan eth2.220 parent eth2 vid 220
+		master eth2.220 -> br10011
+		up eth2.220
+		up br10011
+	`)
+
+	if strings.Contains(strings.Join(leaf1Calls, "\n"), ".120 ") {
+		t.Errorf("leaf1 plan leaks leaf2's VLAN 120")
+	}
+	if strings.Contains(strings.Join(leaf2Calls, "\n"), ".110 ") {
+		t.Errorf("leaf2 plan leaks leaf1's VLAN 110")
+	}
+}
+
+// TestNodeCommandsGolden pins the control plane: IS-IS underlay, iBGP EVPN over
+// the loopbacks, one VRF per VPC.
+func TestNodeCommandsGolden(t *testing.T) {
+	spec := testSpec(t)
+	c := &Controller{Links: NewRecordingLinkManager(), FRR: &recordingFRR{}}
+
+	_, leaf1, err := c.Plan(spec, "leaf1")
+	if err != nil {
+		t.Fatalf("plan leaf1: %v", err)
+	}
+	assertLines(t, "leaf1 frr config", leaf1, `
+		router isis UNDERLAY
+		net 49.0001.0a00.000b.0000.00
+		is-type level-2-only
+		metric-style wide
+		log-adjacency-changes
+		interface lo
+		ip router isis UNDERLAY
+		isis passive
+		interface eth1
+		ip router isis UNDERLAY
+		isis network point-to-point
+		router bgp 65000
+		bgp router-id 10.0.0.11
+		no bgp default ipv4-unicast
+		neighbor 10.0.0.12 remote-as 65000
+		neighbor 10.0.0.12 update-source lo
+		address-family l2vpn evpn
+		neighbor 10.0.0.12 activate
+		advertise-all-vni
+		advertise-svi-ip
+		exit-address-family
+		exit
+		vrf vrf-red
+		vni 20010
+		exit-vrf
+		router bgp 65000 vrf vrf-red
+		address-family ipv4 unicast
+		redistribute connected
+		exit-address-family
+		address-family l2vpn evpn
+		advertise ipv4 unicast
+		exit-address-family
+		exit
+	`)
+
+	joined := strings.Join(leaf1, "\n")
+	// The L2VNIs are learned from the kernel, they must not be configured.
+	if strings.Contains(joined, "10010") || strings.Contains(joined, "10011") {
+		t.Errorf("the L2VNIs must not appear in the control plane config, they are learned from netlink:\n%s", joined)
+	}
+	// The underlay must not carry tenant routes.
+	if strings.Contains(joined, "network 10.0.0.11/32") {
+		t.Errorf("the loopback must be advertised by IS-IS, not by BGP")
+	}
+}
+
+func TestApplySingleNode(t *testing.T) {
+	spec := testSpec(t)
+	links := NewRecordingLinkManager()
+	control := &recordingFRR{}
+	c := NewController(links, control)
+
+	if err := c.Apply(context.Background(), spec, "leaf2"); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if len(links.Calls()) == 0 {
+		t.Fatalf("no dataplane calls recorded")
+	}
+	if len(control.commands) == 0 {
+		t.Fatalf("no control plane commands recorded")
+	}
+	joined := strings.Join(links.Calls(), "\n")
+	if !strings.Contains(joined, "vlan eth2.120") || !strings.Contains(joined, "vlan eth2.220") {
+		t.Errorf("leaf2 did not get its own VLANs:\n%s", joined)
+	}
+	if strings.Contains(joined, "eth2.110") || strings.Contains(joined, "eth2.210") {
+		t.Errorf("leaf2 got leaf1's VLANs:\n%s", joined)
+	}
+	if strings.Contains(joined, "addr lo 10.0.0.11/32") {
+		t.Errorf("applying leaf2 touched leaf1's loopback:\n%s", joined)
+	}
+}
+
+func TestApplyIsIdempotent(t *testing.T) {
+	spec := testSpec(t)
+	links := NewRecordingLinkManager()
+	c := NewController(links, &recordingFRR{})
+
+	if err := c.Apply(context.Background(), spec, "leaf1"); err != nil {
+		t.Fatalf("first apply: %v", err)
+	}
+	first := strings.Join(links.Calls(), "\n")
+	links.Reset()
+	if err := c.Apply(context.Background(), spec, "leaf1"); err != nil {
+		t.Fatalf("second apply: %v", err)
+	}
+	if second := strings.Join(links.Calls(), "\n"); first != second {
+		t.Fatalf("apply is not deterministic:\n--- first ---\n%s\n--- second ---\n%s", first, second)
+	}
+}
+
+func TestDeleteOrder(t *testing.T) {
+	spec := testSpec(t)
+	var events []string
+	links := &tracingLinks{RecordingLinkManager: NewRecordingLinkManager(), events: &events}
+	control := &tracingFRR{events: &events}
+	c := NewController(links, control)
+
+	if err := c.Delete(context.Background(), spec, "leaf1"); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+
+	// The VNI devices go first, then the tenant configuration, then the VRF.
+	// zebra will not drop a VRF while an L3VNI is still associated with it.
+	assertLines(t, "delete order", events, `
+		link delete eth2.210
+		link delete vx10011
+		link delete br10011
+		link delete eth2.110
+		link delete vx10010
+		link delete br10010
+		link delete vx20010
+		link delete br20010
+		link delete vrf-red
+		frr no vrf vrf-red
+	`)
+}
+
+// tracingLinks and tracingFRR append every action to one ordered log.
+type tracingLinks struct {
+	*RecordingLinkManager
+	events *[]string
+}
+
+func (t *tracingLinks) DeleteLink(name string) error {
+	*t.events = append(*t.events, "link delete "+name)
+	return t.RecordingLinkManager.DeleteLink(name)
+}
+
+type tracingFRR struct{ events *[]string }
+
+func (t *tracingFRR) Apply(_ context.Context, cmds []string) error {
+	for _, c := range cmds {
+		*t.events = append(*t.events, "frr "+c)
+	}
+	return nil
+}
+
+func (t *tracingFRR) Query(context.Context, string) (string, error) { return "", nil }
+
+func TestApplyUnknownNode(t *testing.T) {
+	spec := testSpec(t)
+	c := NewController(NewRecordingLinkManager(), &recordingFRR{})
+	err := c.Apply(context.Background(), spec, "spine1")
+	if err == nil || !strings.Contains(err.Error(), "unknown node") {
+		t.Fatalf("expected unknown node error, got %v", err)
+	}
+}
+
+func TestApplyRejectsInvalidSpec(t *testing.T) {
+	spec := testSpec(t)
+	spec.VPCs[0].Segments[0].Gateway = mustAddr(t, "192.168.0.1")
+	c := NewController(NewRecordingLinkManager(), &recordingFRR{})
+	if err := c.Apply(context.Background(), spec, "leaf1"); err == nil {
+		t.Fatal("expected validation error")
+	}
+}
+
+func TestApplyDoesNotMutateCallerSpec(t *testing.T) {
+	spec := testSpec(t)
+	// Deliberately leave the spec un-normalized: defaults must not leak back.
+	c := NewController(NewRecordingLinkManager(), &recordingFRR{})
+	if err := c.Apply(context.Background(), spec, "leaf1"); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if spec.Fabric.ISISArea != "" {
+		t.Errorf("apply mutated the caller's spec: isis area = %q", spec.Fabric.ISISArea)
+	}
+	if spec.Fabric.Nodes[0].ISISNET != "" {
+		t.Errorf("apply mutated the caller's spec: isis net = %q", spec.Fabric.Nodes[0].ISISNET)
+	}
+	if !spec.VPCs[0].GatewayMAC.IsZero() {
+		t.Errorf("apply mutated the caller's spec: gateway mac = %s", spec.VPCs[0].GatewayMAC)
+	}
+}
+
+func TestApplyPropagatesFRRError(t *testing.T) {
+	spec := testSpec(t)
+	c := NewController(NewRecordingLinkManager(), failingFRR{})
+	err := c.Apply(context.Background(), spec, "leaf1")
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("expected the frr error to be reported, got %v", err)
+	}
+}
+
+type failingFRR struct{}
+
+func (failingFRR) Apply(context.Context, []string) error { return errBoom }
+func (failingFRR) Query(context.Context, string) (string, error) {
+	return "", errBoom
+}
+
+var errBoom = &boomError{}
+
+type boomError struct{}
+
+func (*boomError) Error() string { return "boom" }
+
+func TestPlanRelaxesReversePathFilteringBeforeCreatingLinks(t *testing.T) {
+	spec := testSpec(t)
+	rec := NewRecordingLinkManager()
+	c := &Controller{Links: rec, FRR: &recordingFRR{}, Sysctl: rec}
+
+	calls, _, err := c.Plan(spec, "leaf1")
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+
+	sysctlIdx, vxlanIdx := -1, -1
+	for i, call := range calls {
+		switch {
+		case strings.HasPrefix(call, "sysctl net.ipv4.conf.default.rp_filter=0"):
+			sysctlIdx = i
+		case strings.HasPrefix(call, "vxlan vx20010"):
+			vxlanIdx = i
+		}
+	}
+	if sysctlIdx < 0 {
+		t.Fatalf("rp_filter was not relaxed:\n%s", strings.Join(calls, "\n"))
+	}
+	if vxlanIdx < 0 {
+		t.Fatalf("no vxlan in the plan:\n%s", strings.Join(calls, "\n"))
+	}
+	if sysctlIdx > vxlanIdx {
+		t.Errorf("rp_filter must be relaxed before the vxlan device is created")
+	}
+}
+
+func TestSegmentWithoutPortsStillBuildsTheL2Domain(t *testing.T) {
+	spec := testSpec(t)
+	spec.VPCs[0].Segments[1].Ports = nil
+	c := &Controller{Links: NewRecordingLinkManager(), FRR: &recordingFRR{}}
+
+	links, _, err := c.Plan(spec, "leaf1")
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	joined := strings.Join(links, "\n")
+	if !strings.Contains(joined, "vx10011") {
+		t.Errorf("the db segment lost its vxlan device:\n%s", joined)
+	}
+	if strings.Contains(joined, "eth2.210") {
+		t.Errorf("a segment without ports must not create an access interface:\n%s", joined)
+	}
+}
+
+func TestNodeWithoutSegmentsGetsOnlyUnderlay(t *testing.T) {
+	spec := testSpec(t)
+	spec.VPCs[0].Segments[0].VLANs = map[string]uint16{"leaf2": 120}
+	spec.VPCs[0].Segments[0].Ports = map[string][]string{"leaf2": {"eth2"}}
+	spec.VPCs[0].Segments[1].VLANs = map[string]uint16{"leaf2": 220}
+	spec.VPCs[0].Segments[1].Ports = map[string][]string{"leaf2": {"eth2"}}
+	c := &Controller{Links: NewRecordingLinkManager(), FRR: &recordingFRR{}}
+
+	links, commands, err := c.Plan(spec, "leaf1")
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	joined := strings.Join(links, "\n")
+	if strings.Contains(joined, "vrf-red") {
+		t.Errorf("leaf1 should have no tenant dataplane:\n%s", joined)
+	}
+	if !strings.Contains(strings.Join(commands, "\n"), "router isis UNDERLAY") {
+		t.Errorf("leaf1 should still get the IS-IS underlay")
+	}
+	if strings.Contains(strings.Join(commands, "\n"), "vrf vrf-red") {
+		t.Errorf("leaf1 should have no tenant VRF config")
+	}
+}
+
+// addSharedVPC adds a shared services VPC that only leaf2 carries, and makes
+// the tenant VPC import it.
+func addSharedVPC(t *testing.T, s *Spec) {
+	s.VPCs = append(s.VPCs, VPC{
+		Name:       "shared",
+		L3VNI:      20030,
+		ImportVRFs: []string{"red"},
+		Segments: []Segment{{
+			Name:    "svc",
+			L2VNI:   10040,
+			Subnet:  mustPrefix(t, "203.0.113.0/24"),
+			Gateway: mustAddr(t, "203.0.113.1"),
+			VLANs:   map[string]uint16{"leaf2": 530},
+			Ports:   map[string][]string{"leaf2": {"eth2"}},
+		}},
+	})
+	s.VPCs[0].ImportVRFs = []string{"shared"}
+}
+
+func TestImportedVPCPresentWithoutSegments(t *testing.T) {
+	spec := testSpec(t)
+	addSharedVPC(t, spec)
+	c := &Controller{Links: NewRecordingLinkManager(), FRR: &recordingFRR{}}
+
+	// leaf1 carries no shared segment, but it imports the shared VPC, so its
+	// VRF and L3VNI must still be installed for the leaked routes.
+	links, commands, err := c.Plan(spec, "leaf1")
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	joined := strings.Join(links, "\n")
+	for _, want := range []string{"vrf vrf-shared table", "vx20030 vni 20030", "master vx20030 -> br20030"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("leaf1 is missing %q:\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "br10040") {
+		t.Errorf("leaf1 must not get the shared segment's L2 dataplane:\n%s", joined)
+	}
+	// The shared prefix is reached through a route pointing at the imported
+	// VRF device, not through a BGP leak.
+	if !strings.Contains(joined, "203.0.113.0/24 dev vrf-shared") {
+		t.Errorf("leaf1 must cross-reference the shared VRF:\n%s", joined)
+	}
+	if strings.Contains(strings.Join(commands, "\n"), "import vrf") {
+		t.Errorf("routes must not be leaked through BGP (that causes an EVPN re-advertisement loop)")
+	}
+
+	// leaf2 carries the segment and imports the tenant VPC back.
+	links2, _, err := c.Plan(spec, "leaf2")
+	if err != nil {
+		t.Fatalf("plan leaf2: %v", err)
+	}
+	joined2 := strings.Join(links2, "\n")
+	for _, want := range []string{"br10040", "vlan eth2.530", "vx20030"} {
+		if !strings.Contains(joined2, want) {
+			t.Errorf("leaf2 is missing %q:\n%s", want, joined2)
+		}
+	}
+	if !strings.Contains(joined2, "10.10.10.0/24 dev vrf-red") {
+		t.Errorf("leaf2's shared VRF must cross-reference the tenant VRF:\n%s", joined2)
+	}
+}
+
+func TestValidateImportVRFs(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Spec)
+		want   string
+	}{
+		{
+			name:   "unknown vpc",
+			mutate: func(s *Spec) { s.VPCs[0].ImportVRFs = []string{"nope"} },
+			want:   "unknown VPC",
+		},
+		{
+			name:   "self import",
+			mutate: func(s *Spec) { s.VPCs[0].ImportVRFs = []string{"red"} },
+			want:   "must not reference itself",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testSpec(t)
+			s.Normalize()
+			tc.mutate(s)
+			err := s.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}

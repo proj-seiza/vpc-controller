@@ -1,0 +1,127 @@
+{
+  "fabric": {
+    "asn": 65000,
+    "isis_area": "49.0001",
+    "nodes": [
+      {
+        "name": "leaf1",
+        "loopback": "10.0.0.11",
+        "uplinks": [
+          {
+            "interface": "eth1",
+            "address": "10.0.0.0/31",
+            "peer_node": "leaf2"
+          }
+        ]
+      },
+      {
+        "name": "leaf2",
+        "loopback": "10.0.0.12",
+        "uplinks": [
+          {
+            "interface": "eth1",
+            "address": "10.0.0.1/31",
+            "peer_node": "leaf1"
+          }
+        ]
+      }
+    ]
+  },
+  "vpcs": [
+    {
+      "name": "red",
+      "l3vni": 20010,
+      "gateway_mac": "aa:bb:cc:00:00:01",
+      "segments": [
+        {
+          "name": "web",
+          "l2vni": 10010,
+          "subnet": "10.10.10.0/24",
+          "gateway": "10.10.10.1",
+          "vlans": {
+            "leaf1": 110,
+            "leaf2": 120
+          },
+          "ports": {
+            "leaf1": [
+              "eth2"
+            ],
+            "leaf2": [
+              "eth2"
+            ]
+          }
+        },
+        {
+          "name": "db",
+          "l2vni": 10011,
+          "subnet": "10.20.20.0/24",
+          "gateway": "10.20.20.1",
+          "vlans": {
+            "leaf2": 220
+          },
+          "ports": {
+            "leaf2": [
+              "eth2"
+            ]
+          }
+        }
+      ],
+      "import_vrfs": [
+        "shared"
+      ]
+    },
+    {
+      "name": "blue",
+      "l3vni": 20020,
+      "gateway_mac": "aa:bb:cc:00:00:01",
+      "segments": [
+        {
+          "name": "app",
+          "l2vni": 10030,
+          "subnet": "10.30.30.0/24",
+          "gateway": "10.30.30.1",
+          "vlans": {
+            "leaf1": 310,
+            "leaf2": 320
+          },
+          "ports": {
+            "leaf1": [
+              "eth2"
+            ],
+            "leaf2": [
+              "eth2"
+            ]
+          }
+        }
+      ],
+      "import_vrfs": [
+        "shared"
+      ]
+    },
+    {
+      "name": "shared",
+      "l3vni": 20030,
+      "gateway_mac": "aa:bb:cc:00:00:01",
+      "import_vrfs": [
+        "red",
+        "blue"
+      ],
+      "segments": [
+        {
+          "name": "svc",
+          "l2vni": 10040,
+          "subnet": "203.0.113.0/24",
+          "gateway": "203.0.113.1",
+          "vlans": {
+            "leaf2": 530
+          },
+          "ports": {
+            "leaf2": [
+              "eth2"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
