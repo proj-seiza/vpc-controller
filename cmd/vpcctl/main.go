@@ -25,6 +25,7 @@ import (
 	"github.com/proj-seiza/vpc-controller/pkg/nat"
 	"github.com/proj-seiza/vpc-controller/pkg/netlinkd"
 	"github.com/proj-seiza/vpc-controller/pkg/vpc"
+	"github.com/proj-seiza/vpc-controller/pkg/xdp"
 )
 
 const usage = `vpcctl manages an EVPN/VXLAN VPC on the local node.
@@ -133,6 +134,7 @@ func run(args []string) error {
 	controller.Sysctl = links
 	controller.Query = &frr.Client{Binary: *vtyshBin, Timeout: *timeout}
 	controller.NAT = natApplier{}
+	controller.Services = serviceApplier{}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -179,6 +181,41 @@ func run(args []string) error {
 		}
 		printStatus(st)
 		return nil
+	}
+	return nil
+}
+
+// serviceApplier adapts the XDP package to the controller interface.
+type serviceApplier struct{}
+
+func (serviceApplier) ApplyServices(_ context.Context, bindings []vpc.ServiceBinding) error {
+	for _, b := range bindings {
+		if len(b.VIPs) == 0 {
+			if err := xdp.Detach(b.Front); err != nil {
+				return err
+			}
+			if err := xdp.Detach(b.Backend); err != nil {
+				return err
+			}
+			continue
+		}
+		vips := make([]xdp.VIP, len(b.VIPs))
+		for i, v := range b.VIPs {
+			vips[i] = xdp.VIP{Address: v.Address, Port: v.Port, Backend: v.Backend, BackendPort: v.BackendPort}
+		}
+		prog, err := xdp.Load(vips)
+		if err != nil {
+			return err
+		}
+		if err := prog.Attach(b.Front, b.Backend); err != nil {
+			prog.Close()
+			return err
+		}
+		// The programs are attached through netlink, so they keep running
+		// after the handles are released.
+		if err := prog.Close(); err != nil {
+			return err
+		}
 	}
 	return nil
 }

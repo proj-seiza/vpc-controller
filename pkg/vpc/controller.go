@@ -28,6 +28,9 @@ type Controller struct {
 	Query QueryRunner
 	// NAT installs the cross VPC translation rules. It is optional.
 	NAT NATApplier
+	// Services installs the XDP DNAT for VIPs served by nginx. It is
+	// optional.
+	Services ServiceApplier
 	// Sysctl is optional. When set, the kernel tunables the EVPN dataplane
 	// needs (reverse path filtering) are applied before the links are created.
 	Sysctl SysctlWriter
@@ -99,6 +102,9 @@ func (c *Controller) Plan(s *Spec, node string) (links []string, config []byte, 
 	}
 	if c.NAT != nil {
 		planner.NAT = rec
+	}
+	if c.Services != nil {
+		planner.Services = rec
 	}
 	if err := planner.applyNode(context.Background(), spec, node); err != nil {
 		return nil, nil, err
@@ -180,6 +186,10 @@ func (c *Controller) applyNode(ctx context.Context, s *Spec, node string) error 
 	}
 
 	if err := c.applyNAT(ctx, s, node); err != nil {
+		return err
+	}
+
+	if err := c.applyServices(ctx, s, node); err != nil {
 		return err
 	}
 
@@ -354,6 +364,81 @@ func (c *Controller) applyExternalPeers(s *Spec, node string) error {
 	return nil
 }
 
+// applyServices programs the XDP DNAT that hands VIP traffic to nginx.
+//
+// The VIP is made local on the node (a /32 on the tenant VRF) so that EVPN
+// attracts the traffic there; the front interface is the VPC's VNI device,
+// where the routed traffic from the other VTEPs arrives.
+func (c *Controller) applyServices(ctx context.Context, s *Spec, node string) error {
+	if c.Services == nil {
+		return nil
+	}
+
+	var bindings []ServiceBinding
+	byPair := make(map[string]int)
+	for _, v := range s.VPCsForNode(node) {
+		for _, svc := range v.ServicesForNode(node) {
+			if err := c.Links.AddAddress(v.VRF(), netip.PrefixFrom(svc.VIP, 32)); err != nil {
+				return fmt.Errorf("vpc %q: add vip %s to %s: %w", v.Name, svc.VIP, v.VRF(), err)
+			}
+			// The backend port belongs to the tenant VRF: the DNATed packet
+			// has to be routed to nginx inside that VRF, and the reply has to
+			// come back through it.
+			if err := c.Links.SetMaster(svc.BackendInterface, v.VRF()); err != nil {
+				return fmt.Errorf("vpc %q: enslave %s to %s: %w", v.Name, svc.BackendInterface, v.VRF(), err)
+			}
+			if err := c.Links.SetUp(svc.BackendInterface); err != nil {
+				return fmt.Errorf("vpc %q: up %s: %w", v.Name, svc.BackendInterface, err)
+			}
+			// The reverse DNAT rewrites the reply's source to the VIP, which
+			// is a local address. The kernel drops such a packet as a martian
+			// unless the backend interface accepts local sources.
+			if err := c.enableAcceptLocal(svc.BackendInterface); err != nil {
+				return err
+			}
+			front := v.FrontInterfaceFor(svc)
+			key := front + "\x00" + svc.BackendInterface
+			idx, ok := byPair[key]
+			if !ok {
+				bindings = append(bindings, ServiceBinding{Front: front, Backend: svc.BackendInterface})
+				idx = len(bindings) - 1
+				byPair[key] = idx
+			}
+			for _, p := range svc.Ports {
+				bindings[idx].VIPs = append(bindings[idx].VIPs, ServiceVIP{
+					Address:     svc.VIP,
+					Port:        p.Port,
+					Backend:     svc.Backend,
+					BackendPort: p.BackendPort,
+				})
+			}
+		}
+	}
+
+	if err := c.Services.ApplyServices(ctx, bindings); err != nil {
+		return fmt.Errorf("xdp services: %w", err)
+	}
+	return nil
+}
+
+// enableAcceptLocal lets an interface accept packets whose source address is
+// local to the node. The reverse DNAT needs it: the reply leaves nginx with the
+// backend address and is rewritten to the VIP, which the node owns.
+func (c *Controller) enableAcceptLocal(iface string) error {
+	if c.Sysctl == nil {
+		return nil
+	}
+	for key, value := range map[string]string{
+		"net.ipv4.conf." + iface + ".accept_local": "1",
+		"net.ipv4.conf." + iface + ".rp_filter":    "0",
+	} {
+		if err := c.Sysctl.SetSysctl(key, value); err != nil {
+			return fmt.Errorf("sysctl %s=%s: %w", key, value, err)
+		}
+	}
+	return nil
+}
+
 // enableProxyARP lets the segment answer ARP for addresses that it can route
 // (the translated address of a NAT rule lives in another VRF, on another
 // node), instead of letting the hosts on the segment see an unreachable
@@ -460,7 +545,24 @@ func (c *Controller) applyCrossVRFRoutes(s *Spec, node string) error {
 func (c *Controller) deleteNode(ctx context.Context, s *Spec, node string) error {
 	vpcs := s.VPCsForNode(node)
 
-	// 1. Stop translating before anything else disappears.
+	// 1. Stop serving VIPs and translating before anything else disappears.
+	if c.Services != nil {
+		var detach []ServiceBinding
+		for _, v := range s.VPCsForNode(node) {
+			for _, svc := range v.ServicesForNode(node) {
+				detach = append(detach, ServiceBinding{
+					Front:   v.FrontInterfaceFor(svc),
+					Backend: svc.BackendInterface,
+				})
+			}
+		}
+		if len(detach) > 0 {
+			if err := c.Services.ApplyServices(ctx, detach); err != nil {
+				return fmt.Errorf("xdp services: %w", err)
+			}
+		}
+	}
+
 	if c.NAT != nil {
 		if err := c.NAT.ApplyNAT(ctx, nil); err != nil {
 			return fmt.Errorf("nat: %w", err)

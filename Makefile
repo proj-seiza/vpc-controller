@@ -3,9 +3,14 @@ BIN ?= bin/vpcctl
 LAB ?= test/lab/lab.clab.yml
 SPEC ?= test/spec/lab.json
 
-.PHONY: all build test test-privileged e2e e2e-docker e2e-clab-container clab-bin vet fmt plan lab-up lab-down clean
+.PHONY: all bpf build test test-privileged e2e e2e-docker e2e-clab-container clab-bin vet fmt plan lab-up lab-down clean
 
 all: build
+
+# Rebuilds the XDP object embedded in pkg/xdp. Needs docker (clang runs in a
+# container); the result is committed so that a plain "go build" works.
+bpf:
+	./scripts/build-bpf.sh
 
 build:
 	CGO_ENABLED=0 $(GO) build -o $(BIN) ./cmd/vpcctl

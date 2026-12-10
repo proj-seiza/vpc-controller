@@ -84,6 +84,20 @@
           "to": "shared",
           "snat": "203.0.113.100"
         }
+      ],
+      "services": [
+        {
+          "node": "leaf2",
+          "vip": "10.50.50.100",
+          "backend": "10.99.0.2",
+          "backend_interface": "svc0",
+          "ports": [
+            {
+              "port": 80,
+              "backend_port": 8080
+            }
+          ]
+        }
       ]
     },
     {

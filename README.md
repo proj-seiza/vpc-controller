@@ -28,6 +28,7 @@ VPC shared ── VRF vrf-shared / L3VNI 20030
 - [Anycast Gateway (分散ゲートウェイ)](#anycast-gateway-分散ゲートウェイ)
 - [共有セグメント (VPC 間の到達性)](#共有セグメント-vpc-間の到達性)
 - [VPC 間の NAT (nftables)](#vpc-間の-nat-nftables)
+- [eBPF/XDP のサービス VIP (nginx への DNAT)](#ebpfxdp-のサービス-vip-nginx-への-dnat)
 - [外部 eBGP ピア (セグメントの広報)](#外部-ebgp-ピア-セグメントの広報)
 - [データプレーンの作り方](#データプレーンの作り方)
 - [設定は frr.conf を生成して反映](#設定は-frrconf-を生成して反映)
@@ -237,6 +238,59 @@ table inet vpc_nat {
 
 テーブルはライブラリが所有し、適用のたびに作り直すので、定義を変えれば古いルールは残りません。
 
+## eBPF/XDP のサービス VIP (nginx への DNAT)
+
+VPC 内の VIP を、**ノード上の nginx** で受けることができます。TCP の 80/443 を eBPF/XDP で DNAT し、応答は VPC のクライアントへ戻します。
+
+```json
+"services": [{
+  "node": "leaf2",
+  "vip": "10.50.50.100",
+  "backend": "10.99.0.2",
+  "backend_interface": "svc0",
+  "ports": [{ "port": 80, "backend_port": 8080 }]
+}]
+```
+
+| 要素 | 実装 |
+| --- | --- |
+| DNAT | `bpf/xdp_dnat.c` の `xdp_dnat` (フロント側インターフェース) |
+| 逆 DNAT | 同 `xdp_rev_dnat` (バックエンド側 veth) |
+| ロードとアタッチ | `pkg/xdp` (Go + `cilium/ebpf`、netlink でアタッチ) |
+| VIP の引き込み | VRF デバイスに `/32` を付与し EVPN で広告 |
+| ポート | 既定は 80 → 8080、443 → 8443 |
+
+```
+         VPC (10.10.10.0/24)
+                |
+        vx20010 | XDP: dst 10.50.50.100:80 -> 10.99.0.2:8080
+                v
+        vrf-red +-- svc0 --(veth)-- svc1 +-- nginx :8080
+                ^                          |
+                |  XDP: src 10.99.0.2:8080 -> 10.50.50.100:80
+                +--------------------------+
+```
+
+XDP は **generic (SKB) モード**でアタッチします。vxlan や veth はネイティブ XDP を持たないためです。アタッチは netlink 経由なので、`vpcctl` のプロセスが終了してもプログラムは残ります。
+
+C のプログラムはコンテナ内の clang でビルドし、`pkg/xdp` に埋め込みます。
+
+```sh
+./scripts/build-bpf.sh   # または make bpf
+```
+
+### 動かすための条件
+
+- **バックエンドの veth はテナント VRF に入れる**（コントローラが行う）
+- **逆 DNAT のため `accept_local=1`**（コントローラが行う）— 応答の送信元が VIP（ノードのローカルアドレス）になるため
+- **バックエンド側の TX チェックサムオフロードを無効化**する — オフロードされたままの「部分チェックサム」を差分更新すると壊れるため
+
+```sh
+ip netns exec svc ethtool -K svc1 tx off
+```
+
+nginx はバックエンドのアドレスで待ち受けます（例: `listen 10.99.0.2:8080;`）。
+
 ## 外部 eBGP ピア (セグメントの広報)
 
 VPC ごとに、ファブリックの外にあるルーターと **eBGP** を張り、その VPC のセグメントを広報できます。
@@ -330,6 +384,7 @@ pkg/vpc/        Spec (VPC / Segment), 検証, 計画, リコンサイラ, FRR �
 pkg/netlinkd/   netlink ドライバ (vishvananda/netlink) — vpc.LinkManager の実装
 pkg/frr/        frr.conf の書き出しと再読み込み、状態取得用の vtysh クライアント
 pkg/nat/        VPC 間の NAT (google/nftables)
+pkg/xdp/        eBPF/XDP の DNAT (cilium/ebpf でロード・アタッチ)
 cmd/vpcctl/     ノード上で動く CLI (apply / delete / plan / status / validate)
 test/lab/       containerlab トポロジ (leaf1, leaf2, client1, client2, edge)
 test/spec/      ラボ用スペック (VPC red x 2 セグメント + VPC blue x 1 セグメント)
@@ -372,6 +427,7 @@ for _, vni := range status.VNIs { fmt.Println(vni.VNI, vni.Type, vni.VRF) }
 | `vpc.ConfigApplier` | コントロールプレーン（frr.conf の設置） | `frr.FileConfig` |
 | `vpc.QueryRunner` | 状態取得（参照のみ） | `frr.Client` |
 | `vpc.NATApplier` | VPC 間 NAT | `cmd/vpcctl` のアダプタ経由で `nat.Apply` |
+| `vpc.ServiceApplier` | サービス VIP の XDP DNAT | `cmd/vpcctl` のアダプタ経由で `xdp.Load` / `Attach` |
 | `vpc.SysctlWriter` | カーネルチューナブル | `netlinkd.Driver` |
 
 `vpc.RecordingLinkManager` を使うとカーネルに触らず計画だけを取得できます (`vpcctl plan` / `--dry-run` がこれ)。
@@ -430,6 +486,7 @@ docker バックエンドは `vpc-mgmt` / `vpc-underlay` / `vpc-c1` / `vpc-c2` �
 | `TestCrossLeafL2` | red/web と blue/app で、別リーフ・別 VLAN のホスト同士が同一サブネットで疎通 |
 | `TestAnycastGatewayMAC` | 両ホストでゲートウェイ MAC が anycast MAC に解決される |
 | `TestRoutedTraffic` | client1 は red/db のインターフェースを持たない。leaf2 専用サブネットが Type-5 で広告され、leaf1 が VRF にインストールし、L3VNI 経由で疎通する (往復) |
+| `TestServiceVIP` | VIP への HTTP 要求が XDP で nginx に渡り、応答が VPC のクライアントに戻る |
 | `TestNAT` | red から shared への通信で、共有側ホストが送信元を `203.0.113.100` と観測する（`/proc/net/tcp` で確認）。テナントのアドレスは漏れない |
 | `TestSharedSegment` | グローバル帯の共有セグメント (leaf2 のみ) に client1 から到達。テナント VRF ↔ 共有 VRF のクロス参照が入り、L3VNI 経由で疎通 |
 | `TestExternalBGP` | 外部ルーターと eBGP セッションが Established。ローカルのセグメントと、leaf2 にしか無いセグメント（EVPN 経由）が広報され、他 VPC と共有セグメントは広報されない |
@@ -514,8 +571,8 @@ docker 上に 2 リーフ + 2 ホストのファブリックを実際に構築�
 | 項目 | 結果 |
 | --- | --- |
 | `go build ./...` / `go vet ./...` (containerlab タグ含む) | OK |
-| `go test ./...` / `go test -race ./...` | 92 件 パス |
-| `go test -tags containerlab` (docker バックエンド) | 11 件 パス (約 103 秒) |
+| `go test ./...` / `go test -race ./...` | 105 件 パス |
+| `go test -tags containerlab` (docker バックエンド) | 12 件 パス (約 120 秒) |
 | IS-IS 隣接確立・loopback 到達性 | 実機で確認 |
 | VLAN がノードごとに異なること (leaf1 110/310, leaf2 120/220/320) | 実機で確認 |
 | EVPN セッション・VNI 認識・L3VNI の VRF 紐付け | 実機で確認 |
@@ -526,8 +583,9 @@ docker 上に 2 リーフ + 2 ホストのファブリックを実際に構築�
 | 外部ルーターとの eBGP とセグメントの広報 | 実機で確認 |
 | Anycast Gateway の ARP/ND 抑制 | 実機で確認 |
 | VPC 間 NAT (nftables) と送信元変換 | 実機で確認 |
+| XDP DNAT で VIP を nginx に渡し、応答を VPC に戻す | 実機で確認 |
 | delete によるデータプレーン撤去 | 実機で確認 |
-| containerlab 本体での実行 | **実行済み**。`VPC_CLAB_CMD=scripts/clab.sh` 経由で containerlab 0.83.0 + FRR 10.7.1 の `frr` kind を使い、11 件すべてパス |
+| containerlab 本体での実行 | **実行済み**。`VPC_CLAB_CMD=scripts/clab.sh` 経由で containerlab 0.83.0 + FRR 10.7.1 の `frr` kind を使い、12 件すべてパス |
 
 ### FRR のバージョン差
 

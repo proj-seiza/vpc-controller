@@ -85,6 +85,32 @@ type NATRuleSpec struct {
 	SNAT        netip.Addr
 }
 
+// ServiceApplier installs the XDP DNAT that serves VPC VIPs from nginx.
+type ServiceApplier interface {
+	// ApplyServices installs the bindings. A binding with no VIPs detaches
+	// whatever was attached to its interfaces.
+	ApplyServices(ctx context.Context, bindings []ServiceBinding) error
+}
+
+// ServiceBinding is one front/backend interface pair with the VIPs served
+// through it.
+type ServiceBinding struct {
+	// Front is where the VPC's traffic arrives (the VNI device).
+	Front string
+	// Backend is the veth towards nginx.
+	Backend string
+	// VIPs are the service addresses and their port mappings.
+	VIPs []ServiceVIP
+}
+
+// ServiceVIP is one VIP/port pair and the backend that answers for it.
+type ServiceVIP struct {
+	Address     netip.Addr
+	Port        uint16
+	Backend     netip.Addr
+	BackendPort uint16
+}
+
 // QueryRunner runs operational ("show") commands. The controller only uses it
 // to report status; configuration never goes through it.
 type QueryRunner interface {
@@ -151,6 +177,20 @@ func (r *RecordingLinkManager) SetMaster(child, parent string) error {
 // SetNeighSuppress implements LinkManager.
 func (r *RecordingLinkManager) SetNeighSuppress(link string, on bool) error {
 	return r.record("neigh_suppress %s %t", link, on)
+}
+
+// ApplyServices implements ServiceApplier.
+func (r *RecordingLinkManager) ApplyServices(_ context.Context, bindings []ServiceBinding) error {
+	for _, b := range bindings {
+		if len(b.VIPs) == 0 {
+			r.record("xdp detach %s %s", b.Front, b.Backend)
+			continue
+		}
+		for _, v := range b.VIPs {
+			r.record("xdp dnat %s -> %s %s:%d -> %s:%d", b.Front, b.Backend, v.Address, v.Port, v.Backend, v.BackendPort)
+		}
+	}
+	return nil
 }
 
 // ApplyNAT implements NATApplier.

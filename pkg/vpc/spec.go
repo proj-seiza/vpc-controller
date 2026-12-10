@@ -202,6 +202,10 @@ type VPC struct {
 	// NAT translates traffic from this VPC into another VPC.
 	NAT []NATRule `json:"nat,omitempty"`
 
+	// Services are the VIPs inside this VPC that are served by nginx on a
+	// node, through the XDP DNAT.
+	Services []Service `json:"services,omitempty"`
+
 	// UDPPort is the VXLAN destination port. It defaults to DefaultUDPPort.
 	UDPPort uint16 `json:"udp_port,omitempty"`
 
@@ -319,6 +323,48 @@ type NATRule struct {
 	SNAT netip.Addr `json:"snat,omitempty"`
 }
 
+// Service is a VIP inside the VPC that is served by nginx on the node.
+//
+// The XDP programs rewrite TCP traffic to the VIP on the service ports to the
+// backend, and rewrite the replies back to the VIP. Ports 80 and 443 are the
+// defaults: they are what a web front end usually needs.
+type Service struct {
+	// Node is the fabric node that runs nginx for this VIP.
+	Node string `json:"node"`
+
+	// VIP is the service address inside the VPC. It is made local on the node
+	// so that EVPN attracts the traffic there.
+	VIP netip.Addr `json:"vip"`
+
+	// Ports maps the service ports to the backend ports. It defaults to
+	// 80 -> 8080 and 443 -> 8443.
+	Ports []ServicePort `json:"ports,omitempty"`
+
+	// Backend is the address nginx listens on (a veth on the node).
+	Backend netip.Addr `json:"backend"`
+
+	// BackendInterface is the veth that carries the traffic to nginx. Its
+	// peer is expected to live in the namespace where nginx runs.
+	BackendInterface string `json:"backend_interface"`
+
+	// FrontInterface is where the VPC's traffic arrives. It defaults to the
+	// VPC's L3VNI device, which is where routed traffic from other VTEPs
+	// enters the node.
+	FrontInterface string `json:"front_interface,omitempty"`
+}
+
+// ServicePort is one port mapping.
+type ServicePort struct {
+	Port        uint16 `json:"port"`
+	BackendPort uint16 `json:"backend_port"`
+}
+
+// DefaultServicePorts are the ports a web service is expected to answer on.
+var DefaultServicePorts = []ServicePort{
+	{Port: 80, BackendPort: 8080},
+	{Port: 443, BackendPort: 8443},
+}
+
 // Normalize fills in every default value. It is idempotent.
 func (s *Spec) Normalize() {
 	if s.Fabric.ISISArea == "" {
@@ -364,6 +410,11 @@ func (s *Spec) Normalize() {
 		if v.VRFTable == 0 {
 			v.VRFTable = uint32(baseVRFTable + rank[v.Name])
 		}
+		for j := range v.Services {
+			if len(v.Services[j].Ports) == 0 {
+				v.Services[j].Ports = append([]ServicePort(nil), DefaultServicePorts...)
+			}
+		}
 	}
 }
 
@@ -390,6 +441,10 @@ func (s *Spec) Clone() *Spec {
 			v.AnycastGateway = &anycast
 		}
 		v.NAT = append([]NATRule(nil), s.VPCs[i].NAT...)
+		v.Services = append([]Service(nil), s.VPCs[i].Services...)
+		for j := range v.Services {
+			v.Services[j].Ports = append([]ServicePort(nil), s.VPCs[i].Services[j].Ports...)
+		}
 		for j := range v.NAT {
 			v.NAT[j].Source = append([]netip.Prefix(nil), s.VPCs[i].NAT[j].Source...)
 			v.NAT[j].Destination = append([]netip.Prefix(nil), s.VPCs[i].NAT[j].Destination...)
@@ -458,7 +513,7 @@ func (s *Spec) NodeNames() []string {
 func (s *Spec) VPCsForNode(node string) []VPC {
 	needed := make(map[string]bool, len(s.VPCs))
 	for _, v := range s.VPCs {
-		if len(v.SegmentsForNode(node)) > 0 || len(v.ExternalPeersForNode(node)) > 0 {
+		if len(v.SegmentsForNode(node)) > 0 || len(v.ExternalPeersForNode(node)) > 0 || len(v.ServicesForNode(node)) > 0 {
 			needed[v.Name] = true
 		}
 	}
@@ -554,6 +609,25 @@ func (s *Spec) IsNATTarget(name string) bool {
 		}
 	}
 	return false
+}
+
+// ServicesForNode returns the services that the node serves.
+func (v VPC) ServicesForNode(node string) []Service {
+	var out []Service
+	for _, s := range v.Services {
+		if s.Node == node {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// FrontInterfaceFor returns the interface where the VPC's traffic arrives.
+func (v VPC) FrontInterfaceFor(s Service) string {
+	if s.FrontInterface != "" {
+		return s.FrontInterface
+	}
+	return VXLANName(v.L3VNI)
 }
 
 // NATForNode returns the NAT rules that the node applies.
@@ -747,9 +821,11 @@ func (s *Spec) validateVPCs() []error {
 
 		errs = append(errs, s.validateExternalPeers(v)...)
 		errs = append(errs, s.validateNAT(v)...)
+		errs = append(errs, s.validateServices(v)...)
 
 		errs = append(errs, s.validateExternalPeers(v)...)
 		errs = append(errs, s.validateNAT(v)...)
+		errs = append(errs, s.validateServices(v)...)
 
 		for _, dep := range v.ImportVRFs {
 			if dep == v.Name {
@@ -848,6 +924,52 @@ func (s *Spec) validateVPCs() []error {
 		}
 	}
 
+	return errs
+}
+
+// validateServices checks the VIPs served by XDP on the nodes.
+func (s *Spec) validateServices(v VPC) []error {
+	var errs []error
+	where := fmt.Sprintf("vpc %q", v.Name)
+	seen := make(map[string]bool, len(v.Services))
+	for i, svc := range v.Services {
+		sw := fmt.Sprintf("%s services[%d]", where, i)
+		if !s.hasNodeName(svc.Node) {
+			errs = append(errs, fmt.Errorf("%s: unknown node %q", sw, svc.Node))
+			continue
+		}
+		sw = fmt.Sprintf("%s services[%d] (node %q)", where, i, svc.Node)
+		if !svc.VIP.IsValid() || !svc.VIP.Is4() {
+			errs = append(errs, fmt.Errorf("%s: vip must be an IPv4 address", sw))
+		}
+		if !svc.Backend.IsValid() || !svc.Backend.Is4() {
+			errs = append(errs, fmt.Errorf("%s: backend must be an IPv4 address", sw))
+		}
+		if svc.BackendInterface == "" {
+			errs = append(errs, fmt.Errorf("%s: backend_interface must be set", sw))
+		} else if len(svc.BackendInterface) > maxIfaceName {
+			errs = append(errs, fmt.Errorf("%s: backend_interface %q is longer than %d bytes", sw, svc.BackendInterface, maxIfaceName))
+		}
+		if svc.FrontInterface != "" && len(svc.FrontInterface) > maxIfaceName {
+			errs = append(errs, fmt.Errorf("%s: front_interface %q is longer than %d bytes", sw, svc.FrontInterface, maxIfaceName))
+		}
+		if len(svc.Ports) == 0 {
+			errs = append(errs, fmt.Errorf("%s: ports must not be empty", sw))
+		}
+		for _, p := range svc.Ports {
+			if p.Port == 0 {
+				errs = append(errs, fmt.Errorf("%s: port must not be zero", sw))
+			}
+			if p.BackendPort == 0 {
+				errs = append(errs, fmt.Errorf("%s: backend_port must not be zero", sw))
+			}
+			key := fmt.Sprintf("%s:%d", svc.VIP, p.Port)
+			if seen[key] {
+				errs = append(errs, fmt.Errorf("%s: vip %s port %d is already served", sw, svc.VIP, p.Port))
+			}
+			seen[key] = true
+		}
+	}
 	return errs
 }
 

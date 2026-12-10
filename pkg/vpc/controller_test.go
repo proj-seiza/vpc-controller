@@ -853,3 +853,107 @@ func TestValidateNAT(t *testing.T) {
 		})
 	}
 }
+
+func TestServiceVIPPlan(t *testing.T) {
+	spec := testSpec(t)
+	spec.VPCs[0].Services = []Service{{
+		Node:             "leaf2",
+		VIP:              mustAddr(t, "10.50.50.100"),
+		Backend:          mustAddr(t, "10.99.0.2"),
+		BackendInterface: "svc0",
+		Ports:            []ServicePort{{Port: 80, BackendPort: 8080}},
+	}}
+	rec := NewRecordingLinkManager()
+	c := &Controller{Links: rec, Config: &recordingConfig{}, Services: rec}
+
+	links, _, err := c.Plan(spec, "leaf2")
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	joined := strings.Join(links, "\n")
+	for _, want := range []string{
+		"addr vrf-red 10.50.50.100/32",
+		"master svc0 -> vrf-red",
+		"xdp dnat vx20010 -> svc0 10.50.50.100:80 -> 10.99.0.2:8080",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q:\n%s", want, joined)
+		}
+	}
+
+	// leaf1 only carries the VIP route, not the service.
+	leaf1, _, err := c.Plan(spec, "leaf1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(leaf1, "\n"), "xdp") {
+		t.Errorf("leaf1 must not attach the service:\n%s", strings.Join(leaf1, "\n"))
+	}
+}
+
+func TestServiceDefaultsToL3VNIAndWebPorts(t *testing.T) {
+	spec := testSpec(t)
+	spec.VPCs[0].Services = []Service{{
+		Node:             "leaf2",
+		VIP:              mustAddr(t, "10.50.50.100"),
+		Backend:          mustAddr(t, "10.99.0.2"),
+		BackendInterface: "svc0",
+	}}
+	spec.Normalize()
+	svc := spec.VPCs[0].Services[0]
+	if got := spec.VPCs[0].FrontInterfaceFor(svc); got != "vx20010" {
+		t.Errorf("front interface = %q, want vx20010", got)
+	}
+	if len(svc.Ports) != 2 || svc.Ports[0].Port != 80 || svc.Ports[1].Port != 443 {
+		t.Errorf("default ports = %+v, want 80/443", svc.Ports)
+	}
+}
+
+func TestValidateServices(t *testing.T) {
+	base := func() Service {
+		return Service{
+			Node:             "leaf2",
+			VIP:              mustAddr(t, "10.50.50.100"),
+			Backend:          mustAddr(t, "10.99.0.2"),
+			BackendInterface: "svc0",
+			Ports:            []ServicePort{{Port: 80, BackendPort: 8080}},
+		}
+	}
+	tests := []struct {
+		name   string
+		mutate func(*Service)
+		want   string
+	}{
+		{"unknown node", func(s *Service) { s.Node = "spine1" }, "unknown node"},
+		{"bad vip", func(s *Service) { s.VIP = netip.Addr{} }, "vip must be an IPv4 address"},
+		{"bad backend", func(s *Service) { s.Backend = netip.MustParseAddr("2001:db8::1") }, "backend must be an IPv4 address"},
+		{"no backend interface", func(s *Service) { s.BackendInterface = "" }, "backend_interface must be set"},
+		{"zero port", func(s *Service) { s.Ports = []ServicePort{{Port: 0, BackendPort: 8080}} }, "port must not be zero"},
+		{"zero backend port", func(s *Service) { s.Ports = []ServicePort{{Port: 80, BackendPort: 0}} }, "backend_port must not be zero"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testSpec(t)
+			s.Normalize()
+			svc := base()
+			tc.mutate(&svc)
+			s.VPCs[0].Services = []Service{svc}
+			err := s.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+
+	t.Run("duplicate port", func(t *testing.T) {
+		s := testSpec(t)
+		s.Normalize()
+		svc := base()
+		svc.Ports = append(svc.Ports, ServicePort{Port: 80, BackendPort: 8081})
+		s.VPCs[0].Services = []Service{svc}
+		err := s.Validate()
+		if err == nil || !strings.Contains(err.Error(), "already served") {
+			t.Fatalf("expected duplicate port error, got %v", err)
+		}
+	})
+}

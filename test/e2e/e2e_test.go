@@ -266,12 +266,55 @@ func waitFor(t *testing.T, what string, timeout time.Duration, cond func() (bool
 	t.Fatalf("timed out after %s waiting for %s\nlast observation:\n%s", timeout, what, last)
 }
 
-// applyFabric installs the agent and reconciles both leaves.
+// applyFabric installs the agent, prepares the service backend and reconciles
+// both leaves.
 func applyFabric(t *testing.T) {
 	t.Helper()
 	installAgent(t)
+	setupServiceBackend(t, "leaf2")
 	t.Log(applyNode(t, "leaf1"))
 	t.Log(applyNode(t, "leaf2"))
+}
+
+// setupServiceBackend builds the nginx side of the XDP DNAT: a network
+// namespace with a veth towards the node, and nginx listening on the backend
+// address. The node side of the veth (svc0) is what the controller attaches the
+// reverse DNAT program to.
+func setupServiceBackend(t *testing.T, node string) {
+	t.Helper()
+	mustShell(t, node, `
+set -e
+ip netns add svc 2>/dev/null || true
+ip link add svc0 type veth peer name svc1 2>/dev/null || true
+ip link set svc1 netns svc 2>/dev/null || true
+ip addr add 10.99.0.1/24 dev svc0 2>/dev/null || true
+ip link set svc0 up
+ip netns exec svc ip addr add 10.99.0.2/24 dev svc1 2>/dev/null || true
+ip netns exec svc ip link set svc1 up
+ip netns exec svc ip link set lo up
+ip netns exec svc ip route add default via 10.99.0.1 2>/dev/null || true
+
+# containerlab nodes have no default route; add one so that apk can fetch
+ip route show default | grep -q . || ip route add default via 172.20.20.1 2>/dev/null || true
+command -v nginx >/dev/null 2>&1 || apk add --no-cache nginx >/dev/null 2>&1
+# The reverse DNAT adjusts the checksum incrementally, so the replies must not
+# carry a partial (offloaded) checksum.
+command -v ethtool >/dev/null 2>&1 || apk add --no-cache ethtool >/dev/null 2>&1
+ip netns exec svc ethtool -K svc1 tx off 2>/dev/null || true
+mkdir -p /run/nginx /var/log/nginx
+cat > /etc/nginx/http.d/vpc.conf <<'CONF'
+server {
+    listen 10.99.0.2:8080;
+    location / {
+        return 200 "vpc service ok\n";
+    }
+}
+CONF
+pkill nginx 2>/dev/null || true
+sleep 0.3
+ip netns exec svc nginx -g 'daemon off;' >/var/log/nginx/vpc.log 2>&1 &
+sleep 1
+`)
 }
 
 // configureHosts tags the host interfaces with the VLAN that its leaf uses for
@@ -674,6 +717,25 @@ func TestNAT(t *testing.T) {
 	if strings.Contains(strings.ToUpper(out), "0A0A0A0A") {
 		t.Fatalf("the tenant address leaked through the NAT:\n%s", out)
 	}
+}
+
+// TestServiceVIP checks the eBPF/XDP DNAT: a request to the VIP on port 80 is
+// handed to nginx on the node and the reply comes back to the VPC.
+func TestServiceVIP(t *testing.T) {
+	applyFabric(t)
+	configureHosts(t)
+
+	// The VIP is a /32 in the red VRF on leaf2, so EVPN attracts the traffic
+	// there and the XDP program on the VNI device rewrites it.
+	waitFor(t, "leaf1 to learn the service VIP", 120*time.Second, func() (bool, string) {
+		out := vtysh(t, "leaf1", "show ip route vrf vrf-red")
+		return strings.Contains(out, "10.50.50.100/32"), out
+	})
+
+	waitFor(t, "client1 to fetch the VIP through the XDP DNAT", 120*time.Second, func() (bool, string) {
+		out, err := shell(t, "client1", "wget -q -O - -T 3 http://10.50.50.100/")
+		return err == nil && strings.Contains(out, "vpc service ok"), out
+	})
 }
 
 // TestDeleteRemovesDataplane checks that the teardown really removes the VXLAN

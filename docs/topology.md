@@ -278,6 +278,22 @@ leaf2: br10040 / vx10040 で proxy_arp=1 (変換後アドレスの ARP に応答
 `203.0.113.100` は leaf2 の共有セグメント上では「l3mdev 経由で別ノードにあるアドレス」なので、
 proxy ARP が無いとホストの ARP が解決できず返りません。
 
+## 5.4 サービス VIP (XDP DNAT)
+
+leaf2 の nginx が `10.50.50.100:80` の VIP を受けます。
+
+```
+client1 (10.10.10.10) --> leaf1 (vrf-red) --> L3VNI 20010 --> leaf2 vx20010
+  XDP (xdp_dnat): dst 10.50.50.100:80 -> 10.99.0.2:8080
+  --> vrf-red --> svc0 (veth) --> [netns svc] svc1 --> nginx :8080
+  <-- nginx 応答 (src 10.99.0.2:8080)
+  XDP (xdp_rev_dnat on svc0): src -> 10.50.50.100:80
+  --> vrf-red --> vx20010 --> leaf1 --> client1
+```
+
+VIP は leaf2 の `vrf-red` に `/32` で置き、EVPN の Type-5 で広告するので、どのリーフからでも leaf2 に届きます。
+`accept_local` とバックエンド側の TX チェックサムオフロード無効化が前提です。
+
 ## 6. パケットの流れ
 
 ### 6.1 同一セグメント (L2 ストレッチ): client1 → client2
