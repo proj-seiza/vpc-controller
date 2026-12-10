@@ -87,6 +87,8 @@ NET は `49.<area>.<loopback の4オクテット>.<0>` で自動生成します 
 | blue / app | 10030 | 10.30.30.0/24 | 10.30.30.1 | **310** | **320** | client1, client2 |
 | shared / svc | 10040 | 203.0.113.0/24 | 203.0.113.1 | — | **530** | client2 のみ (グローバル帯) |
 
+NAT: `red` → `shared` を leaf1 で変換する (`snat 203.0.113.100`)。
+
 VLAN はノードごとに独立しており、同一セグメント内で必ず異なる値になります (ライブラリのバリデーションで強制)。
 `red/db` は leaf2 にのみ VLAN 220 を持ちます。
 
@@ -140,7 +142,8 @@ leaf1 と同じ構成で、以下が異なります。
 
 ## 5. FRR 設定 (生成結果)
 
-leaf1 に投入される設定の全体です (`configure terminal` 〜 `end` はクライアントが付与)。
+leaf1 に生成される `frr.conf` の本体です。ライブラリはこれをファイルとして書き出し、
+既定では `vtysh -f` で読み込ませます (プロセスは再起動しません)。
 
 ```
 router isis UNDERLAY
@@ -258,6 +261,22 @@ edge# show ip route bgp
 B>* 10.10.10.0/24 [20/0] via 198.51.100.3, eth1, weight 1
 B>* 10.20.20.0/24 [20/0] via 198.51.100.3, eth1, weight 1
 ```
+
+## 5.3 Anycast Gateway と NAT
+
+**Anycast Gateway**: セグメントのブリッジは全リーフで同じ MAC (`aa:bb:cc:00:00:01`) と IP を持ち、
+VXLAN ポートは `neigh_suppress on` で ARP/ND を EVPN の対応表から応答します。
+
+**NAT**: leaf1 が `red` から `shared` への通信を `203.0.113.100` に変換します。
+
+```
+leaf1: nft table inet vpc_nat / chain postrouting / snat to 203.0.113.100
+       vrf-shared に 203.0.113.100/32 (EVPN で広告)
+leaf2: br10040 / vx10040 で proxy_arp=1 (変換後アドレスの ARP に応答)
+```
+
+`203.0.113.100` は leaf2 の共有セグメント上では「l3mdev 経由で別ノードにあるアドレス」なので、
+proxy ARP が無いとホストの ARP が解決できず返りません。
 
 ## 6. パケットの流れ
 

@@ -25,10 +25,12 @@ VPC shared ── VRF vrf-shared / L3VNI 20030
 - [階層モデル](#階層モデル)
 - [アンダーレイ: IS-IS と loopback](#アンダーレイ-isis-と-loopback)
 - [VLAN はノードローカル](#vlan-はノードローカル)
+- [Anycast Gateway (分散ゲートウェイ)](#anycast-gateway-分散ゲートウェイ)
 - [共有セグメント (VPC 間の到達性)](#共有セグメント-vpc-間の到達性)
+- [VPC 間の NAT (nftables)](#vpc-間の-nat-nftables)
 - [外部 eBGP ピア (セグメントの広報)](#外部-ebgp-ピア-セグメントの広報)
 - [データプレーンの作り方](#データプレーンの作り方)
-- [vtysh の pipe の使い方](#vtysh-の-pipe-の使い方)
+- [設定は frr.conf を生成して反映](#設定は-frrconf-を生成して反映)
 - [ディレクトリ構成](#ディレクトリ構成)
 - [ライブラリとして使う](#ライブラリとして使う)
 - [CLI として使う](#cli-として使う)
@@ -148,6 +150,30 @@ $ vpcctl plan --spec test/spec/lab.json --node leaf2 | grep -E "vlan|vx10010"
 - VLAN は 1..4094、VNI は 1..16777215、VNIs はファブリック全体で一意(L3VNI と L2VNI の衝突も不可)
 - ゲートウェイはサブネット内、サブネットはホストビットなし
 
+## Anycast Gateway (分散ゲートウェイ)
+
+各セグメントのブリッジは、**すべてのリーフで同じ MAC と IP を持つ anycast ゲートウェイ**として動きます。
+
+| 要素 | 実装 |
+| --- | --- |
+| ゲートウェイ IP | 全リーフで同一 (`10.10.10.1/24` など) |
+| ゲートウェイ MAC | 全リーフで同一 (`aa:bb:cc:00:00:01`、`gateway_mac` で変更可) |
+| MAC/IP 広告 | `advertise-svi-ip` (EVPN Type-2) |
+| ARP/ND 抑制 | セグメントの VXLAN ポートで `neigh_suppress on` |
+| EVPN 経路 | `advertise-all-vni` (MAC-VRF ごとの Type-2/3) |
+
+**ARP/ND 抑制**が実装の要です。ホストが同一セグメントの相手を ARP すると、リーフは EVPN で学習した対応表から直接応答し、フラッドさせません。
+
+`anycast_gateway: false` にすると、FRR ドキュメントにある「VTEP ごとに固有 MAC」の方式に切り替わります。ノードとセグメントから MAC を決定的に導出し、近傍抑制は無効化します。
+
+```json
+{ "name": "red", "l3vni": 20010, "anycast_gateway": false }
+```
+
+```
+leaf1: bridge br10010 mac 02:00:...   leaf2: bridge br10010 mac 02:00:...
+```
+
 ## 共有セグメント (VPC 間の到達性)
 
 グローバル帯のセグメントを複数 VPC から共有させたいときは、専用の VPC を作り、`import_vrfs` で
@@ -181,6 +207,35 @@ import をたどって自動的に決めます。
 > グローバル帯はラボ内の閉じた空間でしか使えません。この環境では 1 つのグローバル IPv4
 > (`43.229.16.169`) しか持っていないため、外から到達させるにはプロバイダからの prefix 割当か NAT が
 > 必要です。ラボの例では TEST-NET-3 (203.0.113.0/24) を使っています。
+
+## VPC 間の NAT (nftables)
+
+ある VPC から別の VPC へ通信するとき、送信元を相手 VPC のアドレスに変換できます。
+
+```json
+"nat": [{ "node": "leaf1", "to": "shared", "snat": "203.0.113.100" }]
+```
+
+- `node`: 変換を行うノード
+- `to`: 変換先の VPC
+- `source` / `destination`: 対象のプレフィックス（省略時は自 VPC のセグメント / 相手 VPC のセグメント）
+- `snat`: 書き換え後のアドレス（省略時は masquerade）
+
+`google/nftables` でノードのネットワーク名前空間に次のようなテーブルを作ります。
+
+```
+table inet vpc_nat {
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr 10.10.10.0/24 ip daddr 203.0.113.0/24 snat to 203.0.113.100
+    ip saddr 10.20.20.0/24 ip daddr 203.0.113.0/24 snat to 203.0.113.100
+  }
+}
+```
+
+変換後のアドレスは **変換先 VPC の VRF に /32 で持たせ**、EVPN で広告します。これで返りのパケットが変換ノードまで戻ります。さらに変換先 VPC の SVI で **proxy ARP** を有効にするので、変換ノードがそのセグメントにいなくてもホストは変換後アドレスを解決できます。
+
+テーブルはライブラリが所有し、適用のたびに作り直すので、定義を変えれば古いルールは残りません。
 
 ## 外部 eBGP ピア (セグメントの広報)
 
@@ -227,38 +282,56 @@ FRR の EVPN ドキュメントにある **traditional bridge + traditional VXLA
 - セグメントの bridge は SVI を兼ね、anycast MAC を持ちます。VPC の L3VNI は VRF 内の別 bridge に隔離し、IP を持たせません(FRR ドキュメントの推奨構成)。
 - L3VNI を使うため、`net.ipv4.conf.{all,default}.rp_filter=0` をリンク作成前に設定します(カプセル化解除パケットが出力インターフェース以外から来るため)。
 
-## vtysh の pipe の使い方
+## 設定は frr.conf を生成して反映
 
-設定投入は **`vtysh` の標準入力パイプ** に設定行を流し込みます。`copy running-config` や `frr-reload` が使うのと同じ経路です。
+コントロールプレーンは **設定ファイルの生成** で行います。vtysh にコマンドを 1 行ずつ流し込む方式は廃止しました。
+
+1. ノードの `frr.conf` 全体を仕様から生成する（`vpc.NodeConfig`）
+2. ファイルを原子的に書き換える（一時ファイル → rename、所有者は `frr`、0644）
+3. 実行中のデーモンに読み込ませる（既定は `vtysh -f <file>`）
 
 ```
-configure terminal
+frr defaults traditional
+hostname leaf1
+log syslog informational
+!
 router isis UNDERLAY
 net 49.0001.0a00.000b.0000.00
 ...
-end
 ```
 
-1 回のリコンサイル = 1 本のパイプ = デーモンへの 1 往復で済み、途中で切れません。FRR が行を拒否した場合は `%` で始まる行を検出して `*frr.CommandError` として返します (`line N:` 接頭辞にも対応)。
+**ファイルが正**です。FRR は起動時にこのファイルを読むので、再起動後も同じ状態になります。
 
-`show` 系は `vtysh -c "show ..."` で個別に実行し、出力をきれいに受け取ります。
+反映方法は選べます（`--reload`）。
 
-```go
-client := frr.New()                              // 既定で "vtysh"
-client.Apply(ctx, commands)                      // configure terminal 〜 end をパイプで投入
-out, err := client.Query(ctx, "show evpn vni")
+| 値 | 動作 | 用途 |
+| --- | --- | --- |
+| `vtysh`（既定） | `vtysh -f <file>` で読み込む | セッションを切らずに即時反映 |
+| `command` | 任意のコマンドを実行（`--reload-command`） | `systemctl restart frr` など |
+| `none` | 書き込みのみ | ノード再起動や構成管理に任せる |
+
+`vtysh` は **ファイルを読み込む手段** としてだけ使い、設定内容はすべてファイルで表現します。`show` 系（`vpcctl status`）も従来どおり vtysh ですが、こちらは参照専用です。
+
 ```
-
-パイプは端末ではないため、ページャが起動しないよう `VTYSH_PAGER=cat` と `TERM=dumb` を必ず設定します。`--pathspace` を使う場合は `Client.Args = []string{"-N", "pathspace"}` で渡せます。
+$ vpcctl plan --spec test/spec/lab.json --node leaf1
+## dataplane (netlink)
+  addr eth3 198.51.100.3/24
+  ...
+## control plane (/etc/frr/frr.conf)
+frr defaults traditional
+hostname leaf1
+...
+```
 
 ## ディレクトリ構成
 
 ```
 pkg/vpc/        Spec (VPC / Segment), 検証, 計画, リコンサイラ, FRR 設定生成, 状態パース
 pkg/netlinkd/   netlink ドライバ (vishvananda/netlink) — vpc.LinkManager の実装
-pkg/frr/        vtysh の pipe クライアント
+pkg/frr/        frr.conf の書き出しと再読み込み、状態取得用の vtysh クライアント
+pkg/nat/        VPC 間の NAT (google/nftables)
 cmd/vpcctl/     ノード上で動く CLI (apply / delete / plan / status / validate)
-test/lab/       containerlab トポロジ (leaf1, leaf2, client1, client2)
+test/lab/       containerlab トポロジ (leaf1, leaf2, client1, client2, edge)
 test/spec/      ラボ用スペック (VPC red x 2 セグメント + VPC blue x 1 セグメント)
 test/e2e/       containerlab 統合テスト (//go:build containerlab)
 ```
@@ -276,8 +349,12 @@ spec := &vpc.Spec{ /* fabric + vpcs */ }
 spec.Normalize()
 if err := spec.Validate(); err != nil { return err }
 
-ctl := vpc.NewController(netlinkd.New(), frr.New())
-ctl.Sysctl = netlinkd.New()   // rp_filter を落とす
+ctl := vpc.NewController(netlinkd.New(), &frr.FileConfig{
+	Path:   "/etc/frr/frr.conf",
+	Reload: frr.ReloadVtysh,      // 生成したファイルを vtysh -f で読み込ませる
+})
+ctl.Sysctl = netlinkd.New()      // rp_filter を落とす
+ctl.Query = frr.New()            // status 用（参照のみ）
 if err := ctl.Apply(ctx, spec, "leaf1"); err != nil { return err }
 
 status, err := ctl.Status(ctx, spec, "leaf1")
@@ -292,7 +369,9 @@ for _, vni := range status.VNIs { fmt.Println(vni.VNI, vni.Type, vni.VRF) }
 | インターフェース | 役割 | 実装 |
 | --- | --- | --- |
 | `vpc.LinkManager` | データプレーン | `netlinkd.Driver`, `vpc.RecordingLinkManager` |
-| `vpc.FRRManager` | コントロールプレーン | `frr.Client` |
+| `vpc.ConfigApplier` | コントロールプレーン（frr.conf の設置） | `frr.FileConfig` |
+| `vpc.QueryRunner` | 状態取得（参照のみ） | `frr.Client` |
+| `vpc.NATApplier` | VPC 間 NAT | `cmd/vpcctl` のアダプタ経由で `nat.Apply` |
 | `vpc.SysctlWriter` | カーネルチューナブル | `netlinkd.Driver` |
 
 `vpc.RecordingLinkManager` を使うとカーネルに触らず計画だけを取得できます (`vpcctl plan` / `--dry-run` がこれ)。
@@ -304,7 +383,8 @@ go build -o bin/vpcctl ./cmd/vpcctl
 
 bin/vpcctl validate --spec test/spec/lab.json
 bin/vpcctl plan     --spec test/spec/lab.json --node leaf1
-bin/vpcctl apply    --spec test/spec/lab.json --node leaf1
+bin/vpcctl apply    --spec test/spec/lab.json --node leaf1   # frr.conf を生成して反映
+bin/vpcctl apply    --spec test/spec/lab.json --node leaf1 --reload none --frr-conf /tmp/frr.conf
 bin/vpcctl status   --spec test/spec/lab.json --node leaf1
 bin/vpcctl delete   --spec test/spec/lab.json --node leaf1
 ```
@@ -350,6 +430,7 @@ docker バックエンドは `vpc-mgmt` / `vpc-underlay` / `vpc-c1` / `vpc-c2` �
 | `TestCrossLeafL2` | red/web と blue/app で、別リーフ・別 VLAN のホスト同士が同一サブネットで疎通 |
 | `TestAnycastGatewayMAC` | 両ホストでゲートウェイ MAC が anycast MAC に解決される |
 | `TestRoutedTraffic` | client1 は red/db のインターフェースを持たない。leaf2 専用サブネットが Type-5 で広告され、leaf1 が VRF にインストールし、L3VNI 経由で疎通する (往復) |
+| `TestNAT` | red から shared への通信で、共有側ホストが送信元を `203.0.113.100` と観測する（`/proc/net/tcp` で確認）。テナントのアドレスは漏れない |
 | `TestSharedSegment` | グローバル帯の共有セグメント (leaf2 のみ) に client1 から到達。テナント VRF ↔ 共有 VRF のクロス参照が入り、L3VNI 経由で疎通 |
 | `TestExternalBGP` | 外部ルーターと eBGP セッションが Established。ローカルのセグメントと、leaf2 にしか無いセグメント（EVPN 経由）が広報され、他 VPC と共有セグメントは広報されない |
 | `TestDeleteRemovesDataplane` | delete でデータプレーンが消え、IS-IS と他ノードは無傷 |
@@ -433,8 +514,8 @@ docker 上に 2 リーフ + 2 ホストのファブリックを実際に構築�
 | 項目 | 結果 |
 | --- | --- |
 | `go build ./...` / `go vet ./...` (containerlab タグ含む) | OK |
-| `go test ./...` / `go test -race ./...` | 80 件 パス |
-| `go test -tags containerlab` (docker バックエンド) | 10 件 パス (約 71 秒) |
+| `go test ./...` / `go test -race ./...` | 92 件 パス |
+| `go test -tags containerlab` (docker バックエンド) | 11 件 パス (約 103 秒) |
 | IS-IS 隣接確立・loopback 到達性 | 実機で確認 |
 | VLAN がノードごとに異なること (leaf1 110/310, leaf2 120/220/320) | 実機で確認 |
 | EVPN セッション・VNI 認識・L3VNI の VRF 紐付け | 実機で確認 |
@@ -443,8 +524,10 @@ docker 上に 2 リーフ + 2 ホストのファブリックを実際に構築�
 | Type-5 ルートの広告・インストールと L3VNI 経由のルーティング | 実機で確認 |
 | グローバル帯の共有セグメントへの VPC 間到達 (クロス参照) | 実機で確認 |
 | 外部ルーターとの eBGP とセグメントの広報 | 実機で確認 |
+| Anycast Gateway の ARP/ND 抑制 | 実機で確認 |
+| VPC 間 NAT (nftables) と送信元変換 | 実機で確認 |
 | delete によるデータプレーン撤去 | 実機で確認 |
-| containerlab 本体での実行 | **実行済み**。`VPC_CLAB_CMD=scripts/clab.sh` 経由で containerlab 0.83.0 + FRR 10.7.1 の `frr` kind を使い、10 件すべてパス |
+| containerlab 本体での実行 | **実行済み**。`VPC_CLAB_CMD=scripts/clab.sh` 経由で containerlab 0.83.0 + FRR 10.7.1 の `frr` kind を使い、11 件すべてパス |
 
 ### FRR のバージョン差
 

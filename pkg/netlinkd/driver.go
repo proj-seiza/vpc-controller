@@ -206,6 +206,18 @@ func (d *Driver) SetMaster(child, parent string) error {
 	return nil
 }
 
+// SetNeighSuppress turns ARP/ND suppression on or off for a bridge port.
+func (d *Driver) SetNeighSuppress(name string, on bool) error {
+	l, err := netlink.LinkByName(name)
+	if err != nil {
+		return fmt.Errorf("lookup %s: %w", name, err)
+	}
+	if err := netlink.LinkSetBrNeighSuppress(l, on); err != nil {
+		return fmt.Errorf("set neigh_suppress %t on %s: %w", on, name, err)
+	}
+	return nil
+}
+
 // EnsureRoute makes dst reachable through the device dev inside a VRF table.
 //
 // Pointing the nexthop at a VRF device is what "ip route add X dev vrf-Y"

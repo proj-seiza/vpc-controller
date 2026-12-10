@@ -1,9 +1,13 @@
 // Command vpcctl reconciles the EVPN/VXLAN VPC described by a JSON spec on the
-// node it runs on, using netlink for the dataplane and vtysh for FRR.
+// node it runs on.
+//
+// The dataplane is programmed with netlink. The control plane is generated as a
+// complete frr.conf and installed as a file; FRR picks it up when the daemons
+// restart. vtysh is only used to read status.
 //
 // It is meant to be executed inside each fabric node (for example with
-// containerlab + docker exec), where it programs the local kernel and talks to
-// the local FRR daemons over vtysh's pipe.
+// containerlab + docker exec), where it programs the local kernel and writes
+// the local FRR configuration.
 package main
 
 import (
@@ -18,6 +22,7 @@ import (
 	"time"
 
 	"github.com/proj-seiza/vpc-controller/pkg/frr"
+	"github.com/proj-seiza/vpc-controller/pkg/nat"
 	"github.com/proj-seiza/vpc-controller/pkg/netlinkd"
 	"github.com/proj-seiza/vpc-controller/pkg/vpc"
 )
@@ -27,18 +32,21 @@ const usage = `vpcctl manages an EVPN/VXLAN VPC on the local node.
 usage: vpcctl <command> [flags]
 
 commands:
-  apply      reconcile the node towards the spec
+  apply      reconcile the node towards the spec (writes frr.conf)
   delete     remove the tenant configuration from the node
-  plan       print the dataplane calls and FRR commands without applying
-  status     show the EVPN BGP sessions and VNI table of the node
+  plan       print the dataplane calls and the generated frr.conf
+  status     show the IS-IS neighbours, EVPN sessions and VNI table
   validate   check the spec and print a summary
 
 flags:
-  --spec PATH    spec file, "-" for stdin (default "spec.json")
-  --node NAME    fabric node to act on (default: the hostname)
-  --vtysh PATH   vtysh binary (default "vtysh")
-  --timeout DUR  timeout for a single vtysh call (default 30s)
-  --verbose      log every netdev change
+  --spec PATH        spec file, "-" for stdin (default "spec.json")
+  --node NAME        fabric node to act on (default: the hostname)
+  --frr-conf PATH    generated configuration file (default /etc/frr/frr.conf)
+  --reload MODE      how FRR picks the file up: vtysh|command|none (default vtysh)
+  --reload-command C command to run when --reload=command
+  --vtysh PATH       vtysh binary, used for status only (default "vtysh")
+  --timeout DUR      timeout for a single operation (default 20s)
+  --verbose          log every netdev change
 `
 
 func main() {
@@ -68,12 +76,15 @@ func run(args []string) error {
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	var (
-		specPath = fs.String("spec", "spec.json", "spec file, - for stdin")
-		nodeName = fs.String("node", "", "fabric node name (default: hostname)")
-		vtyshBin = fs.String("vtysh", "vtysh", "vtysh binary")
-		timeout  = fs.Duration("timeout", frr.DefaultTimeout, "timeout for a single vtysh call")
-		verbose  = fs.Bool("verbose", false, "log every netdev change")
-		dryRun   = fs.Bool("dry-run", false, "plan only")
+		specPath  = fs.String("spec", "spec.json", "spec file, - for stdin")
+		nodeName  = fs.String("node", "", "fabric node name (default: hostname)")
+		frrConf   = fs.String("frr-conf", frr.DefaultConfigPath, "generated configuration file")
+		reload    = fs.String("reload", string(frr.ReloadVtysh), "reload mode: vtysh|command|none")
+		reloadCmd = fs.String("reload-command", "", "command to run when --reload=command")
+		vtyshBin  = fs.String("vtysh", "vtysh", "vtysh binary (status only)")
+		timeout   = fs.Duration("timeout", frr.DefaultReloadTimeout, "timeout for a single operation")
+		verbose   = fs.Bool("verbose", false, "log every netdev change")
+		dryRun    = fs.Bool("dry-run", false, "plan only")
 	)
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -110,12 +121,20 @@ func run(args []string) error {
 	links := netlinkd.New()
 	links.Log = logger
 
-	client := &frr.Client{Binary: *vtyshBin, Timeout: *timeout, DryRun: *dryRun}
-	controller := vpc.NewController(links, client)
+	writer := &frr.FileConfig{
+		Path:    *frrConf,
+		Reload:  frr.ReloadPolicy(*reload),
+		Command: strings.Fields(*reloadCmd),
+		Timeout: *timeout,
+		Log:     logger,
+	}
+	controller := vpc.NewController(links, writer)
 	controller.Log = logger
 	controller.Sysctl = links
+	controller.Query = &frr.Client{Binary: *vtyshBin, Timeout: *timeout}
+	controller.NAT = natApplier{}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	switch command {
@@ -124,20 +143,20 @@ func run(args []string) error {
 		return nil
 
 	case "plan":
-		calls, commands, err := controller.Plan(spec, node)
+		calls, cfg, err := controller.Plan(spec, node)
 		if err != nil {
 			return err
 		}
-		printPlan(node, calls, commands)
+		printPlan(node, *frrConf, calls, cfg)
 		return nil
 
 	case "apply":
 		if *dryRun {
-			calls, commands, err := controller.Plan(spec, node)
+			calls, cfg, err := controller.Plan(spec, node)
 			if err != nil {
 				return err
 			}
-			printPlan(node, calls, commands)
+			printPlan(node, *frrConf, calls, cfg)
 			return nil
 		}
 		if err := controller.Apply(ctx, spec, node); err != nil {
@@ -162,6 +181,17 @@ func run(args []string) error {
 		return nil
 	}
 	return nil
+}
+
+// natApplier adapts the nftables package to the controller interface.
+type natApplier struct{}
+
+func (natApplier) ApplyNAT(ctx context.Context, rules []vpc.NATRuleSpec) error {
+	payload := make([]nat.Rule, len(rules))
+	for i, r := range rules {
+		payload[i] = nat.Rule{Source: r.Source, Destination: r.Destination, SNAT: r.SNAT}
+	}
+	return nat.Apply(ctx, payload)
 }
 
 func loadSpec(path string) (*vpc.Spec, error) {
@@ -213,21 +243,20 @@ func printSummary(spec *vpc.Spec) {
 				}
 			}
 		}
+		for _, ep := range v.ExternalPeers {
+			fmt.Printf("    external peer %-15s as %-6d on %s:%s\n", ep.Peer, ep.RemoteAS, ep.Node, ep.Interface)
+		}
 	}
 }
 
-func printPlan(node string, calls, commands []string) {
+func printPlan(node, path string, calls []string, cfg []byte) {
 	fmt.Printf("# plan for node %s\n", node)
 	fmt.Println("## dataplane (netlink)")
 	for _, c := range calls {
 		fmt.Println("  " + c)
 	}
-	fmt.Println("## control plane (vtysh pipe)")
-	fmt.Println("configure terminal")
-	for _, c := range commands {
-		fmt.Println(c)
-	}
-	fmt.Println("end")
+	fmt.Printf("## control plane (%s)\n", path)
+	fmt.Print(string(cfg))
 }
 
 func printStatus(st *vpc.NodeStatus) {

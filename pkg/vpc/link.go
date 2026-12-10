@@ -36,6 +36,11 @@ type LinkManager interface {
 	// SetMaster enslaves child to parent.
 	SetMaster(child, parent string) error
 
+	// SetNeighSuppress turns ARP/ND suppression on or off for a bridge port.
+	// It is what makes the distributed anycast gateway scale: the VXLAN port
+	// answers from the EVPN table instead of flooding the request.
+	SetNeighSuppress(link string, on bool) error
+
 	// AddAddress adds addr to the link.
 	AddAddress(link string, addr netip.Prefix) error
 
@@ -56,13 +61,33 @@ type SysctlWriter interface {
 	SetSysctl(key, value string) error
 }
 
-// FRRManager is the control plane driver: it applies configuration and runs
-// show commands. *frr.Client implements it.
-type FRRManager interface {
-	// Apply enters configuration mode, runs commands in order and leaves it.
-	Apply(ctx context.Context, commands []string) error
+// ConfigApplier installs the FRR configuration of a node.
+//
+// The controller renders the complete frr.conf for the node from the spec and
+// hands it over; the implementation is responsible for writing it where FRR
+// reads it and for making the running daemons pick it up. Implementations that
+// only write the file (no reload) are valid: the next daemon restart applies it.
+type ConfigApplier interface {
+	Apply(ctx context.Context, node string, config []byte) error
+}
 
-	// Query runs a single operational command and returns its output.
+// NATApplier installs the source NAT rules of a node. Implementations are
+// expected to replace the previous rule set, so that a reconcile converges.
+type NATApplier interface {
+	// ApplyNAT installs exactly these rules; an empty list clears them.
+	ApplyNAT(ctx context.Context, rules []NATRuleSpec) error
+}
+
+// NATRuleSpec is one resolved source NAT rule.
+type NATRuleSpec struct {
+	Source      netip.Prefix
+	Destination netip.Prefix
+	SNAT        netip.Addr
+}
+
+// QueryRunner runs operational ("show") commands. The controller only uses it
+// to report status; configuration never goes through it.
+type QueryRunner interface {
 	Query(ctx context.Context, command string) (string, error)
 }
 
@@ -113,9 +138,42 @@ func (r *RecordingLinkManager) EnsureVLAN(name, parent string, vlan uint16) erro
 	return r.record("vlan %s parent %s vid %d", name, parent, vlan)
 }
 
+// EnsureRoute implements LinkManager.
+func (r *RecordingLinkManager) EnsureRoute(table uint32, dst netip.Prefix, dev string) error {
+	return r.record("route table %d %s dev %s", table, dst, dev)
+}
+
 // SetMaster implements LinkManager.
 func (r *RecordingLinkManager) SetMaster(child, parent string) error {
 	return r.record("master %s -> %s", child, parent)
+}
+
+// SetNeighSuppress implements LinkManager.
+func (r *RecordingLinkManager) SetNeighSuppress(link string, on bool) error {
+	return r.record("neigh_suppress %s %t", link, on)
+}
+
+// ApplyNAT implements NATApplier.
+func (r *RecordingLinkManager) ApplyNAT(_ context.Context, rules []NATRuleSpec) error {
+	if len(rules) == 0 {
+		return r.record("nat flush")
+	}
+	for _, rule := range rules {
+		from := rule.Source.String()
+		if !rule.Source.IsValid() {
+			from = "any"
+		}
+		to := rule.Destination.String()
+		if !rule.Destination.IsValid() {
+			to = "any"
+		}
+		snat := rule.SNAT.String()
+		if !rule.SNAT.IsValid() {
+			snat = "masquerade"
+		}
+		r.record("nat %s -> %s snat %s", from, to, snat)
+	}
+	return nil
 }
 
 // AddAddress implements LinkManager.
@@ -126,11 +184,6 @@ func (r *RecordingLinkManager) AddAddress(link string, addr netip.Prefix) error 
 // SetUp implements LinkManager.
 func (r *RecordingLinkManager) SetUp(name string) error { return r.record("up %s", name) }
 
-// EnsureRoute implements LinkManager.
-func (r *RecordingLinkManager) EnsureRoute(table uint32, dst netip.Prefix, dev string) error {
-	return r.record("route table %d %s dev %s", table, dst, dev)
-}
-
 // DeleteLink implements LinkManager.
 func (r *RecordingLinkManager) DeleteLink(name string) error { return r.record("delete %s", name) }
 
@@ -139,14 +192,19 @@ func (r *RecordingLinkManager) SetSysctl(key, value string) error {
 	return r.record("sysctl %s=%s", key, value)
 }
 
-// recordingFRR records control plane commands instead of applying them.
-type recordingFRR struct {
-	commands []string
+// recordingConfig records the rendered configuration instead of writing it.
+type recordingConfig struct {
+	node   string
+	config []byte
 }
 
-func (r *recordingFRR) Apply(_ context.Context, commands []string) error {
-	r.commands = append(r.commands, commands...)
+func (r *recordingConfig) Apply(_ context.Context, node string, config []byte) error {
+	r.node = node
+	r.config = append([]byte(nil), config...)
 	return nil
 }
 
-func (r *recordingFRR) Query(_ context.Context, _ string) (string, error) { return "", nil }
+// recordingQuery answers status queries with empty output.
+type recordingQuery struct{}
+
+func (recordingQuery) Query(context.Context, string) (string, error) { return "", nil }

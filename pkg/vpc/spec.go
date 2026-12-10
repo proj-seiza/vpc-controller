@@ -49,6 +49,9 @@ const (
 
 	// ISISInstance is the IS-IS process tag configured on every node.
 	ISISInstance = "UNDERLAY"
+
+	// DefaultFRRDefaults is the "frr defaults" profile written to frr.conf.
+	DefaultFRRDefaults = "traditional"
 )
 
 // DefaultAnycastMAC is used as the distributed anycast gateway MAC when a VPC
@@ -127,6 +130,10 @@ type Fabric struct {
 	// 49.0001. All nodes must share it to form adjacencies.
 	ISISArea string `json:"isis_area,omitempty"`
 
+	// FRRDefaults is the "frr defaults" profile written at the top of the
+	// generated frr.conf. It defaults to "traditional".
+	FRRDefaults string `json:"frr_defaults,omitempty"`
+
 	Nodes []Node `json:"nodes"`
 }
 
@@ -184,6 +191,16 @@ type VPC struct {
 	// defaults to DefaultAnycastMAC and is shared by all segments of the VPC,
 	// as required for symmetric IRB.
 	GatewayMAC MAC `json:"gateway_mac,omitempty"`
+
+	// AnycastGateway turns the distributed anycast gateway off when set to
+	// false. In that mode every node derives its own MAC for each segment and
+	// ARP/ND suppression is left disabled, which is the "unique MAC per VTEP"
+	// variant from the FRR documentation. The gateway address itself is still
+	// the same on every VTEP.
+	AnycastGateway *bool `json:"anycast_gateway,omitempty"`
+
+	// NAT translates traffic from this VPC into another VPC.
+	NAT []NATRule `json:"nat,omitempty"`
 
 	// UDPPort is the VXLAN destination port. It defaults to DefaultUDPPort.
 	UDPPort uint16 `json:"udp_port,omitempty"`
@@ -276,10 +293,39 @@ type ExternalPeer struct {
 	Multihop uint8 `json:"multihop,omitempty"`
 }
 
+// NATRule source-NATs traffic from this VPC into another VPC.
+//
+// The translated source lives in the target VPC, so the remote side can route
+// the replies back to the node that does the translation. The rule is
+// programmed with nftables in the node's network namespace.
+type NATRule struct {
+	// Node is the fabric node that performs the translation.
+	Node string `json:"node"`
+
+	// To is the target VPC.
+	To string `json:"to"`
+
+	// Source lists the prefixes to translate. It defaults to the segments of
+	// this VPC that exist on the node.
+	Source []netip.Prefix `json:"source,omitempty"`
+
+	// Destination lists the target prefixes. It defaults to the segments of
+	// the target VPC.
+	Destination []netip.Prefix `json:"destination,omitempty"`
+
+	// SNAT is the address the source is rewritten to. It must be routable in
+	// the target VPC: the controller adds it to the target VRF on this node so
+	// that replies come back here. When it is unset the rule masquerades.
+	SNAT netip.Addr `json:"snat,omitempty"`
+}
+
 // Normalize fills in every default value. It is idempotent.
 func (s *Spec) Normalize() {
 	if s.Fabric.ISISArea == "" {
 		s.Fabric.ISISArea = DefaultISISArea
+	}
+	if s.Fabric.FRRDefaults == "" {
+		s.Fabric.FRRDefaults = DefaultFRRDefaults
 	}
 	for i := range s.Fabric.Nodes {
 		n := &s.Fabric.Nodes[i]
@@ -339,6 +385,15 @@ func (s *Spec) Clone() *Spec {
 		v := &out.VPCs[i]
 		v.GatewayMAC = append(MAC(nil), s.VPCs[i].GatewayMAC...)
 		v.ImportVRFs = append([]string(nil), s.VPCs[i].ImportVRFs...)
+		if s.VPCs[i].AnycastGateway != nil {
+			anycast := *s.VPCs[i].AnycastGateway
+			v.AnycastGateway = &anycast
+		}
+		v.NAT = append([]NATRule(nil), s.VPCs[i].NAT...)
+		for j := range v.NAT {
+			v.NAT[j].Source = append([]netip.Prefix(nil), s.VPCs[i].NAT[j].Source...)
+			v.NAT[j].Destination = append([]netip.Prefix(nil), s.VPCs[i].NAT[j].Destination...)
+		}
 		v.ExternalPeers = append([]ExternalPeer(nil), s.VPCs[i].ExternalPeers...)
 		v.Segments = make([]Segment, len(s.VPCs[i].Segments))
 		copy(v.Segments, s.VPCs[i].Segments)
@@ -450,6 +505,66 @@ func (s *Spec) VPC(name string) (*VPC, bool) {
 		}
 	}
 	return nil, false
+}
+
+// AnycastEnabled reports whether the distributed anycast gateway is in use.
+func (v VPC) AnycastEnabled() bool {
+	return v.AnycastGateway == nil || *v.AnycastGateway
+}
+
+// GatewayMACFor returns the MAC of the segment's gateway on a node.
+//
+// With the anycast gateway every node uses the shared VPC MAC, which is what
+// lets a host keep the same neighbour entry when it moves between VTEPs.
+// Without it each segment gets its own locally administered MAC per node.
+func (v VPC) GatewayMACFor(node, segment string) MAC {
+	if v.AnycastEnabled() {
+		return v.GatewayMAC
+	}
+	return derivedMAC(node + "/" + v.Name + "/" + segment)
+}
+
+// derivedMAC builds a stable locally administered MAC from a string.
+func derivedMAC(seed string) MAC {
+	const offset32, prime32 = 2166136261, 16777619
+	h := uint32(offset32)
+	for i := 0; i < len(seed); i++ {
+		h ^= uint32(seed[i])
+		h *= prime32
+	}
+	return MAC{
+		0x02, 0x00,
+		byte(h >> 24), byte(h >> 16), byte(h >> 8), byte(h),
+	}
+}
+
+// IsNATTarget reports whether another VPC translates traffic into this one.
+// Such a VPC has to answer ARP for the translated address on its segments, so
+// that hosts on the segment can reach it even though the node doing the
+// translation is elsewhere.
+func (s *Spec) IsNATTarget(name string) bool {
+	for _, v := range s.VPCs {
+		if v.Name == name {
+			continue
+		}
+		for _, r := range v.NAT {
+			if r.To == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// NATForNode returns the NAT rules that the node applies.
+func (v VPC) NATForNode(node string) []NATRule {
+	var out []NATRule
+	for _, r := range v.NAT {
+		if r.Node == node {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // ExternalPeersForNode returns the external BGP peers that the node holds.
@@ -631,8 +746,10 @@ func (s *Spec) validateVPCs() []error {
 		}
 
 		errs = append(errs, s.validateExternalPeers(v)...)
+		errs = append(errs, s.validateNAT(v)...)
 
 		errs = append(errs, s.validateExternalPeers(v)...)
+		errs = append(errs, s.validateNAT(v)...)
 
 		for _, dep := range v.ImportVRFs {
 			if dep == v.Name {
@@ -731,6 +848,41 @@ func (s *Spec) validateVPCs() []error {
 		}
 	}
 
+	return errs
+}
+
+// validateNAT checks the cross VPC NAT rules.
+func (s *Spec) validateNAT(v VPC) []error {
+	var errs []error
+	where := fmt.Sprintf("vpc %q", v.Name)
+	for i, r := range v.NAT {
+		nw := fmt.Sprintf("%s nat[%d]", where, i)
+		if !s.hasNodeName(r.Node) {
+			errs = append(errs, fmt.Errorf("%s: unknown node %q", nw, r.Node))
+			continue
+		}
+		nw = fmt.Sprintf("%s nat[%d] (node %q)", where, i, r.Node)
+		if r.To == "" {
+			errs = append(errs, fmt.Errorf("%s: to must be set", nw))
+		} else if r.To == v.Name {
+			errs = append(errs, fmt.Errorf("%s: a VPC cannot NAT into itself", nw))
+		} else if !s.hasVPCName(r.To) {
+			errs = append(errs, fmt.Errorf("%s: unknown target vpc %q", nw, r.To))
+		}
+		for _, p := range r.Source {
+			if !p.IsValid() || !p.Addr().Is4() {
+				errs = append(errs, fmt.Errorf("%s: source %s must be an IPv4 prefix", nw, p))
+			}
+		}
+		for _, p := range r.Destination {
+			if !p.IsValid() || !p.Addr().Is4() {
+				errs = append(errs, fmt.Errorf("%s: destination %s must be an IPv4 prefix", nw, p))
+			}
+		}
+		if r.SNAT.IsValid() && !r.SNAT.Is4() {
+			errs = append(errs, fmt.Errorf("%s: snat %s must be IPv4", nw, r.SNAT))
+		}
+	}
 	return errs
 }
 

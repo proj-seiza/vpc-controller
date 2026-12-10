@@ -9,8 +9,12 @@ import (
 	"net/netip"
 )
 
-// Controller reconciles the kernel dataplane and the FRR control plane of one
+// Controller reconciles the kernel dataplane and the FRR configuration of one
 // node towards a Spec.
+//
+// The control plane is file based: the controller renders the complete frr.conf
+// for the node and hands it to the ConfigApplier, which writes it and makes the
+// daemons reload. Nothing is pushed command by command into vtysh.
 //
 // A Controller is bound to a single node's network and control planes: call it
 // inside the node (a container, a VM, a network namespace) or through whatever
@@ -18,8 +22,12 @@ import (
 type Controller struct {
 	// Links programs the dataplane and is required.
 	Links LinkManager
-	// FRR programs the control plane and is required.
-	FRR FRRManager
+	// Config installs the FRR configuration and is required.
+	Config ConfigApplier
+	// Query answers operational commands. It is only needed for Status.
+	Query QueryRunner
+	// NAT installs the cross VPC translation rules. It is optional.
+	NAT NATApplier
 	// Sysctl is optional. When set, the kernel tunables the EVPN dataplane
 	// needs (reverse path filtering) are applied before the links are created.
 	Sysctl SysctlWriter
@@ -28,8 +36,8 @@ type Controller struct {
 }
 
 // NewController returns a Controller.
-func NewController(links LinkManager, frr FRRManager) *Controller {
-	return &Controller{Links: links, FRR: frr}
+func NewController(links LinkManager, config ConfigApplier) *Controller {
+	return &Controller{Links: links, Config: config}
 }
 
 func (c *Controller) log() *slog.Logger {
@@ -55,7 +63,7 @@ func (c *Controller) Apply(ctx context.Context, s *Spec, nodes ...string) error 
 }
 
 // Delete removes the tenant configuration from the named nodes, or from every
-// node when none is named.
+// node when none is named. The underlay and the EVPN overlay survive.
 func (c *Controller) Delete(ctx context.Context, s *Spec, nodes ...string) error {
 	targets, spec, err := c.prepare(s, nodes)
 	if err != nil {
@@ -70,10 +78,10 @@ func (c *Controller) Delete(ctx context.Context, s *Spec, nodes ...string) error
 	return nil
 }
 
-// Plan returns the dataplane calls and the control plane commands for a node,
-// without touching anything. It powers --dry-run and makes the plan reviewable
-// before it is applied.
-func (c *Controller) Plan(s *Spec, node string) (links []string, commands []string, err error) {
+// Plan returns the dataplane calls and the generated frr.conf for a node,
+// without touching anything. It powers --dry-run and makes the result
+// reviewable before it is applied.
+func (c *Controller) Plan(s *Spec, node string) (links []string, config []byte, err error) {
 	spec := s.Clone()
 	spec.Normalize()
 	if err := spec.Validate(); err != nil {
@@ -84,23 +92,26 @@ func (c *Controller) Plan(s *Spec, node string) (links []string, commands []stri
 	}
 
 	rec := NewRecordingLinkManager()
-	control := &recordingFRR{}
-	planner := &Controller{Links: rec, FRR: control, Log: c.Log}
+	control := &recordingConfig{}
+	planner := &Controller{Links: rec, Config: control, Log: c.Log}
 	if c.Sysctl != nil {
 		planner.Sysctl = rec
+	}
+	if c.NAT != nil {
+		planner.NAT = rec
 	}
 	if err := planner.applyNode(context.Background(), spec, node); err != nil {
 		return nil, nil, err
 	}
-	return rec.Calls(), control.commands, nil
+	return rec.Calls(), control.config, nil
 }
 
 func (c *Controller) prepare(s *Spec, nodes []string) ([]string, *Spec, error) {
 	if c.Links == nil {
 		return nil, nil, errors.New("controller has no LinkManager")
 	}
-	if c.FRR == nil {
-		return nil, nil, errors.New("controller has no FRRManager")
+	if c.Config == nil {
+		return nil, nil, errors.New("controller has no ConfigApplier")
 	}
 	// Normalize and validate a copy so that the caller's spec is never
 	// mutated and concurrent callers cannot observe half defaulted values.
@@ -155,7 +166,7 @@ func (c *Controller) applyNode(ctx context.Context, s *Spec, node string) error 
 
 	// --- tenants --------------------------------------------------------
 	for _, v := range s.VPCsForNode(node) {
-		if err := c.applyVPC(v, node, n.Loopback); err != nil {
+		if err := c.applyVPC(v, node, n.Loopback, s.IsNATTarget(v.Name)); err != nil {
 			return fmt.Errorf("vpc %q: %w", v.Name, err)
 		}
 	}
@@ -168,74 +179,20 @@ func (c *Controller) applyNode(ctx context.Context, s *Spec, node string) error 
 		return err
 	}
 
+	if err := c.applyNAT(ctx, s, node); err != nil {
+		return err
+	}
+
 	// --- control plane --------------------------------------------------
-	cmds, err := s.NodeCommands(node)
+	// The configuration is generated as a whole and installed as a file.
+	cfg, err := s.NodeConfig(node)
 	if err != nil {
 		return err
 	}
-	if len(cmds) > 0 {
-		if err := c.FRR.Apply(ctx, cmds); err != nil {
-			return fmt.Errorf("frr: %w", err)
-		}
+	if err := c.Config.Apply(ctx, node, cfg); err != nil {
+		return fmt.Errorf("write frr config: %w", err)
 	}
 
-	return nil
-}
-
-// applyExternalPeers prepares the links towards the routers outside the fabric.
-// The peering port (or its VLAN sub-interface) is addressed and put in the
-// tenant VRF so that the eBGP session is established inside that VRF.
-func (c *Controller) applyExternalPeers(s *Spec, node string) error {
-	for _, v := range s.VPCsForNode(node) {
-		for _, ep := range v.ExternalPeersForNode(node) {
-			link := ep.Interface
-			if ep.VLAN != 0 {
-				link = AccessInterfaceName(ep.Interface, ep.VLAN)
-				if err := c.Links.EnsureVLAN(link, ep.Interface, ep.VLAN); err != nil {
-					return fmt.Errorf("vpc %q: vlan %s: %w", v.Name, link, err)
-				}
-				if err := c.Links.SetUp(ep.Interface); err != nil {
-					return fmt.Errorf("vpc %q: up %s: %w", v.Name, ep.Interface, err)
-				}
-			}
-			if err := c.Links.AddAddress(link, ep.Address); err != nil {
-				return fmt.Errorf("vpc %q: add %s to %s: %w", v.Name, ep.Address, link, err)
-			}
-			if err := c.Links.SetMaster(link, v.VRF()); err != nil {
-				return fmt.Errorf("vpc %q: enslave %s to %s: %w", v.Name, link, v.VRF(), err)
-			}
-			if err := c.Links.SetUp(link); err != nil {
-				return fmt.Errorf("vpc %q: up %s: %w", v.Name, link, err)
-			}
-		}
-	}
-	return nil
-}
-
-// applyCrossVRFRoutes installs the routes that let a VPC reach the VPCs it
-// imports (a shared services VPC, for example).
-//
-// The route points at the imported VRF device, so the kernel re-resolves the
-// packet in that VRF's table. Nothing is exported to BGP, which keeps the
-// imported prefixes out of EVPN and therefore out of the re-advertisement loop
-// that "import vrf" would create.
-func (c *Controller) applyCrossVRFRoutes(s *Spec, node string) error {
-	for _, v := range s.VPCsForNode(node) {
-		for _, dep := range v.ImportVRFs {
-			imported, ok := s.VPC(dep)
-			if !ok {
-				continue
-			}
-			for _, sg := range imported.Segments {
-				if !sg.Subnet.IsValid() {
-					continue
-				}
-				if err := c.Links.EnsureRoute(v.VRFTable, sg.Subnet, imported.VRF()); err != nil {
-					return fmt.Errorf("vpc %q: route %s via %s: %w", v.Name, sg.Subnet, imported.VRF(), err)
-				}
-			}
-		}
-	}
 	return nil
 }
 
@@ -265,7 +222,7 @@ func (c *Controller) relaxReversePathFilter(s *Spec, node string) error {
 // the node participates in. The VLAN is the node's own VLAN for that segment:
 // the same segment is a different VLAN everywhere, which is the point of the
 // model.
-func (c *Controller) applyVPC(v VPC, node string, local netip.Addr) error {
+func (c *Controller) applyVPC(v VPC, node string, local netip.Addr, natTarget bool) error {
 	vrf := v.VRF()
 
 	// The IP-VRF: a VRF device plus the L3VNI that carries routed traffic
@@ -305,7 +262,7 @@ func (c *Controller) applyVPC(v VPC, node string, local netip.Addr) error {
 		vlan, _ := sg.VLANFor(node)
 
 		bridge := L2BridgeName(sg.L2VNI)
-		if err := c.Links.EnsureBridge(bridge, v.GatewayMAC.HardwareAddr()); err != nil {
+		if err := c.Links.EnsureBridge(bridge, v.GatewayMACFor(node, sg.Name).HardwareAddr()); err != nil {
 			return fmt.Errorf("bridge %s: %w", bridge, err)
 		}
 		if err := c.Links.SetMaster(bridge, vrf); err != nil {
@@ -328,6 +285,13 @@ func (c *Controller) applyVPC(v VPC, node string, local netip.Addr) error {
 		if err := c.Links.SetUp(vxlan); err != nil {
 			return fmt.Errorf("up %s: %w", vxlan, err)
 		}
+		if v.AnycastEnabled() {
+			// The anycast gateway answers ARP/ND from the EVPN table, so the
+			// request never floods the fabric.
+			if err := c.Links.SetNeighSuppress(vxlan, true); err != nil {
+				return fmt.Errorf("neigh_suppress %s: %w", vxlan, err)
+			}
+		}
 
 		// Access ports: a tagged sub-interface carrying this node's VLAN.
 		for _, port := range sg.Ports[node] {
@@ -346,19 +310,178 @@ func (c *Controller) applyVPC(v VPC, node string, local netip.Addr) error {
 		if err := c.Links.SetUp(bridge); err != nil {
 			return fmt.Errorf("up %s: %w", bridge, err)
 		}
+
+		// A VPC that other VPCs NAT into has to answer ARP for the
+		// translated address, even when the translation happens on another
+		// node: the host sees the translated address as on-link.
+		if natTarget {
+			if err := c.enableProxyARP(bridge, vxlan); err != nil {
+				return err
+			}
+		}
 	}
 
+	return nil
+}
+
+// applyExternalPeers prepares the links towards the routers outside the fabric.
+// The peering port (or its VLAN sub-interface) is addressed and put in the
+// tenant VRF so that the eBGP session is established inside that VRF.
+func (c *Controller) applyExternalPeers(s *Spec, node string) error {
+	for _, v := range s.VPCsForNode(node) {
+		for _, ep := range v.ExternalPeersForNode(node) {
+			link := ep.Interface
+			if ep.VLAN != 0 {
+				link = AccessInterfaceName(ep.Interface, ep.VLAN)
+				if err := c.Links.EnsureVLAN(link, ep.Interface, ep.VLAN); err != nil {
+					return fmt.Errorf("vpc %q: vlan %s: %w", v.Name, link, err)
+				}
+				if err := c.Links.SetUp(ep.Interface); err != nil {
+					return fmt.Errorf("vpc %q: up %s: %w", v.Name, ep.Interface, err)
+				}
+			}
+			if err := c.Links.AddAddress(link, ep.Address); err != nil {
+				return fmt.Errorf("vpc %q: add %s to %s: %w", v.Name, ep.Address, link, err)
+			}
+			if err := c.Links.SetMaster(link, v.VRF()); err != nil {
+				return fmt.Errorf("vpc %q: enslave %s to %s: %w", v.Name, link, v.VRF(), err)
+			}
+			if err := c.Links.SetUp(link); err != nil {
+				return fmt.Errorf("vpc %q: up %s: %w", v.Name, link, err)
+			}
+		}
+	}
+	return nil
+}
+
+// enableProxyARP lets the segment answer ARP for addresses that it can route
+// (the translated address of a NAT rule lives in another VRF, on another
+// node), instead of letting the hosts on the segment see an unreachable
+// neighbour.
+func (c *Controller) enableProxyARP(links ...string) error {
+	if c.Sysctl == nil {
+		return nil
+	}
+	for _, link := range links {
+		key := "net.ipv4.conf." + link + ".proxy_arp"
+		if err := c.Sysctl.SetSysctl(key, "1"); err != nil {
+			return fmt.Errorf("sysctl %s=1: %w", key, err)
+		}
+	}
+	return nil
+}
+
+// applyNAT installs the source NAT rules of the node.
+//
+// A rule of VPC A towards VPC B translates A's sources into an address of B, so
+// that B can route the replies back. The translated address is made local in
+// B's VRF on this node (and therefore advertised into EVPN), which is what
+// makes the return path work from any VTEP.
+func (c *Controller) applyNAT(ctx context.Context, s *Spec, node string) error {
+	if c.NAT == nil {
+		return nil
+	}
+
+	var rules []NATRuleSpec
+	for _, v := range s.VPCsForNode(node) {
+		for _, r := range v.NATForNode(node) {
+			target, ok := s.VPC(r.To)
+			if !ok {
+				continue
+			}
+
+			sources := r.Source
+			if len(sources) == 0 {
+				for _, sg := range v.Segments {
+					if sg.Subnet.IsValid() {
+						sources = append(sources, sg.Subnet)
+					}
+				}
+			}
+			dests := r.Destination
+			if len(dests) == 0 {
+				for _, sg := range target.Segments {
+					if sg.Subnet.IsValid() {
+						dests = append(dests, sg.Subnet)
+					}
+				}
+			}
+
+			for _, src := range sources {
+				for _, dst := range dests {
+					rules = append(rules, NATRuleSpec{Source: src, Destination: dst, SNAT: r.SNAT})
+				}
+			}
+
+			if r.SNAT.IsValid() {
+				// Hold the translated address locally in the target VRF so
+				// that the reply is delivered here and conntrack can undo the
+				// translation.
+				if err := c.Links.AddAddress(target.VRF(), netip.PrefixFrom(r.SNAT, 32)); err != nil {
+					return fmt.Errorf("vpc %q: add nat address %s to %s: %w", v.Name, r.SNAT, target.VRF(), err)
+				}
+			}
+		}
+	}
+
+	if err := c.NAT.ApplyNAT(ctx, rules); err != nil {
+		return fmt.Errorf("nat: %w", err)
+	}
+	return nil
+}
+
+// applyCrossVRFRoutes installs the routes that let a VPC reach the VPCs it
+// imports (a shared services VPC, for example).
+//
+// The route points at the imported VRF device, so the kernel re-resolves the
+// packet in that VRF's table. Nothing is exported to BGP, which keeps the
+// imported prefixes out of EVPN and therefore out of the re-advertisement loop
+// that "import vrf" would create.
+func (c *Controller) applyCrossVRFRoutes(s *Spec, node string) error {
+	for _, v := range s.VPCsForNode(node) {
+		for _, dep := range v.ImportVRFs {
+			imported, ok := s.VPC(dep)
+			if !ok {
+				continue
+			}
+			for _, sg := range imported.Segments {
+				if !sg.Subnet.IsValid() {
+					continue
+				}
+				if err := c.Links.EnsureRoute(v.VRFTable, sg.Subnet, imported.VRF()); err != nil {
+					return fmt.Errorf("vpc %q: route %s via %s: %w", v.Name, sg.Subnet, imported.VRF(), err)
+				}
+			}
+		}
+	}
 	return nil
 }
 
 func (c *Controller) deleteNode(ctx context.Context, s *Spec, node string) error {
 	vpcs := s.VPCsForNode(node)
 
-	// 1. Tear the dataplane down: segment devices, then the L3VNI, then the
-	// VRF itself. FRR derives the VNI to VRF association from the kernel, so
-	// while the devices exist it refuses to release either the L3VNI or the
-	// VRF ("Please unconfigure l3vni N"). Removing the VRF device also takes
-	// the tenant BGP instance down with it.
+	// 1. Stop translating before anything else disappears.
+	if c.NAT != nil {
+		if err := c.NAT.ApplyNAT(ctx, nil); err != nil {
+			return fmt.Errorf("nat: %w", err)
+		}
+	}
+
+	// 2. Replace the node configuration with the fabric only version. The
+	// tenant VRFs and their sessions disappear from frr.conf, and the daemons
+	// reload it.
+	cfg, err := s.NodeConfigFabricOnly(node)
+	if err != nil {
+		return err
+	}
+	if err := c.Config.Apply(ctx, node, cfg); err != nil {
+		return fmt.Errorf("write frr config: %w", err)
+	}
+
+	// 3. Tear the dataplane down: segment devices, the L3VNI, the external
+	// peer sub-interfaces and finally the tenant VRF itself. FRR derives the
+	// VNI to VRF association from the kernel, so this has to follow the
+	// configuration change.
 	for i := len(vpcs) - 1; i >= 0; i-- {
 		v := vpcs[i]
 		segs := v.SegmentsForNode(node)
@@ -387,11 +510,9 @@ func (c *Controller) deleteNode(ctx context.Context, s *Spec, node string) error
 		if err := c.Links.DeleteLink(L3BridgeName(v.L3VNI)); err != nil {
 			return fmt.Errorf("delete %s: %w", L3BridgeName(v.L3VNI), err)
 		}
-	}
-	for i := len(vpcs) - 1; i >= 0; i-- {
 		// Only the VLAN sub-interface is ours; when the peer runs on the port
 		// itself the port belongs to the topology and is left alone.
-		for _, ep := range vpcs[i].ExternalPeersForNode(node) {
+		for _, ep := range v.ExternalPeersForNode(node) {
 			if ep.VLAN == 0 {
 				continue
 			}
@@ -400,24 +521,8 @@ func (c *Controller) deleteNode(ctx context.Context, s *Spec, node string) error
 				return fmt.Errorf("delete %s: %w", access, err)
 			}
 		}
-	}
-
-	for i := len(vpcs) - 1; i >= 0; i-- {
-		vrf := vpcs[i].VRF()
-		if err := c.Links.DeleteLink(vrf); err != nil {
-			return fmt.Errorf("delete %s: %w", vrf, err)
-		}
-	}
-
-	// 2. Drop the VRF stanzas. The VRF must be inactive by now, otherwise FRR
-	// refuses to delete it ("Only inactive VRFs can be deleted").
-	stanzas, err := s.VRFDeleteCommands(node)
-	if err != nil {
-		return err
-	}
-	if len(stanzas) > 0 {
-		if err := c.FRR.Apply(ctx, stanzas); err != nil {
-			return fmt.Errorf("frr: %w", err)
+		if err := c.Links.DeleteLink(v.VRF()); err != nil {
+			return fmt.Errorf("delete %s: %w", v.VRF(), err)
 		}
 	}
 

@@ -55,11 +55,14 @@ func (c *Controller) Status(ctx context.Context, s *Spec, node string) (*NodeSta
 		return nil, fmt.Errorf("unknown node %q", node)
 	}
 
-	summary, err := c.FRR.Query(ctx, "show bgp l2vpn evpn summary")
+	if c.Query == nil {
+		return nil, fmt.Errorf("controller has no QueryRunner")
+	}
+	summary, err := c.Query.Query(ctx, "show bgp l2vpn evpn summary")
 	if err != nil {
 		return nil, fmt.Errorf("show bgp l2vpn evpn summary: %w", err)
 	}
-	vnis, err := c.FRR.Query(ctx, "show evpn vni")
+	vnis, err := c.Query.Query(ctx, "show evpn vni")
 	if err != nil {
 		return nil, fmt.Errorf("show evpn vni: %w", err)
 	}
@@ -76,7 +79,7 @@ func (c *Controller) Status(ctx context.Context, s *Spec, node string) (*NodeSta
 
 	// The underlay is reported best effort: a node without IS-IS configured
 	// is still worth showing.
-	if isis, err := c.FRR.Query(ctx, "show isis neighbor"); err == nil {
+	if isis, err := c.Query.Query(ctx, "show isis neighbor"); err == nil {
 		st.ISIS = ParseISISNeighbors(isis)
 		st.Raw["show isis neighbor"] = isis
 	}

@@ -397,6 +397,15 @@ func TestApplyConverges(t *testing.T) {
 
 	// The segment bridges and the L3VNI bridge live in the tenant VRF.
 	assertContains(t, mustShell(t, "leaf1", "ip -d link show br10010"), "vrf-red", "leaf1 segment bridge in vrf")
+
+	// The anycast gateway answers ARP/ND from the EVPN table: every segment
+	// VXLAN port has neighbour suppression on.
+	for _, leaf := range []string{"leaf1", "leaf2"} {
+		for _, vni := range segmentVNIs[leaf] {
+			out := mustShell(t, leaf, "bridge -d link show dev vx"+vni)
+			assertContains(t, out, "neigh_suppress on", leaf+" vx"+vni+" neigh_suppress")
+		}
+	}
 	assertContains(t, mustShell(t, "leaf1", "ip -d link show br20010"), "vrf-red", "leaf1 l3vni bridge in vrf")
 
 	// Re-applying must converge without error.
@@ -625,6 +634,45 @@ func TestExternalBGP(t *testing.T) {
 	}
 	if out := vtysh(t, "edge", "show ip route"); strings.Contains(out, "203.0.113.0/24") {
 		t.Fatalf("the edge router must not receive the shared VPC's segment:\n%s", out)
+	}
+}
+
+// TestNAT checks that a VPC can be source NATed into another VPC.
+//
+// client1 (red/web) connects to the shared host: the shared host must see the
+// translation address 203.0.113.100 instead of the tenant address.
+func TestNAT(t *testing.T) {
+	applyFabric(t)
+	configureHosts(t)
+
+	// The shared segment is reachable (this also proves the return path of the
+	// translated address).
+	waitFor(t, "client1 to reach the shared host", 150*time.Second, func() (bool, string) {
+		out, err := shell(t, "client1", "ping -c 2 -W 2 203.0.113.11")
+		return err == nil && !strings.Contains(out, "100% packet loss"), out
+	})
+
+	// Listen on the shared host and connect from the tenant VPC. The
+	// connection is held open so that the peer address can be observed.
+	mustShell(t, "client2", "pkill nc 2>/dev/null; sleep 1; nc -l -p 9999 >/tmp/nc.out 2>&1 &")
+	defer shell(t, "client2", "pkill nc")
+	mustShell(t, "client1", "(sleep 8) | nc -w 10 203.0.113.11 9999 >/dev/null 2>&1 &")
+
+	// 203.0.113.100 is CB007164, printed byte swapped by the kernel as
+	// 647100CB. The listener is dual stack, so the accepted socket shows up
+	// in tcp6 with a v4 mapped address.
+	waitFor(t, "the shared host to see the translated source address", 45*time.Second, func() (bool, string) {
+		out, err := shell(t, "client2", "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null")
+		if err != nil {
+			return false, out
+		}
+		return strings.Contains(strings.ToUpper(out), "647100CB"), out
+	})
+
+	// The tenant address must not leak to the shared host.
+	out, _ := shell(t, "client2", "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null")
+	if strings.Contains(strings.ToUpper(out), "0A0A0A0A") {
+		t.Fatalf("the tenant address leaked through the NAT:\n%s", out)
 	}
 }
 
